@@ -1,60 +1,86 @@
 //! Fortitude-specific Foundry cheatcodes (`IVm`) intercepted at [`FORT_VM_ADDRESS`].
 //!
 //! Exposed to `.t.for` test contracts via `lib/fort-std/src/Test.for`:
-//! - `vm.dealShielded(tag32 account, uint256 amount)`
-//! - `vm.prankCallerTag(tag32 tag)`
-//! - `vm.startPrankCallerTag(tag32 tag)` / `vm.stopPrankCallerTag()`
+//! - `vm.dealShielded(tag32 account, uint256 amount)` / `vm.shieldedBalance(tag32 account)`
+//! - `vm.prankWallet(bytes32 seed)` / `vm.startPrankWallet(bytes32 seed)` / `vm.stopPrankWallet()`
+//! - `vm.deriveCallerTag(bytes32 seed, tag32 targetContract) -> tag32`
+//! - `vm.prankCallerTag(tag32 tag)` / `vm.startPrankCallerTag(tag32 tag)` / `vm.stopPrankCallerTag()`
 //! - `vm.expectNullifierSpent(bytes32 nullifier)` / `vm.spendNullifier(bytes32 nullifier)`
-//! - `vm.advanceEpoch(uint64 epochs)`
-//! - `vm.expectShieldedDeposit(uint256 amount)`
-//! - `vm.sponsorGas(tag32 sponsor)`
+//! - `vm.advanceEpoch(uint64 epochs)` / `vm.currentEpoch()`
+//! - `vm.expectShieldedDeposit(uint256 amount)` / `vm.attachShieldedValue(uint256 amount)`
+//! - `vm.sponsorGas(tag32 sponsor)` / `vm.activeGasSponsor()`
 //! - `vm.expectStateRoot(bytes32 expectedRoot)` / `vm.stateRoot() -> bytes32`
-//! - `vm.expectRevert()` / `vm.expectRevert(string reason)`
+//! - `vm.expectRevert()` / `vm.expectRevertWithReason(string reason)`
 //! - `vm.warp(uint64 timestampMs)` / `vm.roll(uint64 blockHeight)`
 //! - `vm.deployArtifact(string pathOrName, bytes initArgs) -> tag32`
 
-use crate::abi::fip4_selector;
+use crate::{abi::fip4_selector, crypto::derive_wallet_caller_tag};
 use eyre::{Result, bail};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Canonical 32-byte Fortitude Cheatcode VM address (Ethereum `HEVM_ADDRESS` left-padded to 32 bytes):
-/// `0x0000000000000000000000007109709ecfa91a80626ff3989d68f67f5b1dd12d`.
+/// Canonical 32-byte Fortitude-native Cheatcode VM address (`SHA3-256("fort:foundry:vm:v1:")`):
+/// `0x0b5579d431c734a07adc70517876916bdfdf36ed1b1fd48c09514f4e41dc24a8`.
 pub const FORT_VM_ADDRESS: [u8; 32] = [
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-    0x71, 0x09, 0x70, 0x9e, 0xcf, 0xa9, 0x1a, 0x80, 0x62, 0x6f, 0xf3, 0x98,
-    0x9d, 0x68, 0xf6, 0x7f, 0x5b, 0x1d, 0xd1, 0x2d,
+    0x0b, 0x55, 0x79, 0xd4, 0x31, 0xc7, 0x34, 0xa0, 0x7a, 0xdc, 0x70, 0x51, 0x78, 0x76, 0x91,
+    0x6b, 0xdf, 0xdf, 0x36, 0xed, 0x1b, 0x1f, 0xd4, 0x8c, 0x09, 0x51, 0x4f, 0x4e, 0x41, 0xdc,
+    0x24, 0xa8,
 ];
 
-/// Little-endian representation produced when `forc` lowers `tag32(0x0000...7109709e...5b1dd12d)`.
+/// Little-endian representation produced when `forc` lowers `tag32(0x0b5579d4...41dc24a8)`.
 pub const FORT_VM_ADDRESS_LE: [u8; 32] = [
-    0x2d, 0xd1, 0x1d, 0x5b, 0x7f, 0xf6, 0x68, 0x9d, 0x98, 0xf3, 0x6f, 0x62,
-    0x80, 0x1a, 0xa9, 0xcf, 0x9e, 0x70, 0x09, 0x71, 0x00, 0x00, 0x00, 0x00,
-    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0xa8, 0x24, 0xdc, 0x41, 0x4e, 0x4f, 0x51, 0x09, 0x8c, 0xd4, 0x1f, 0x1b, 0xed, 0x36, 0xdf,
+    0xdf, 0x6b, 0x91, 0x76, 0x78, 0x51, 0x70, 0xdc, 0x7a, 0xa0, 0x34, 0xc7, 0x31, 0xd4, 0x79,
+    0x55, 0x0b,
+];
+
+/// Legacy left-padded 20-byte Ethereum `HEVM_ADDRESS` kept strictly for backwards compatibility
+/// with previously compiled `.t.for` test artifacts.
+pub const LEGACY_EVM_VM_ADDRESS: [u8; 32] = [
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x71, 0x09, 0x70,
+    0x9e, 0xcf, 0xa9, 0x1a, 0x80, 0x62, 0x6f, 0xf3, 0x98, 0x9d, 0x68, 0xf6, 0x7f, 0x5b, 0x1d,
+    0xd1, 0x2d,
+];
+
+/// Little-endian form of [`LEGACY_EVM_VM_ADDRESS`].
+pub const LEGACY_EVM_VM_ADDRESS_LE: [u8; 32] = [
+    0x2d, 0xd1, 0x1d, 0x5b, 0x7f, 0xf6, 0x68, 0x9d, 0x98, 0xf3, 0x6f, 0x62, 0x80, 0x1a, 0xa9,
+    0xcf, 0x9e, 0x70, 0x09, 0x71, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00,
 ];
 
 /// Returns `true` if `addr` identifies the Fortitude Foundry Cheatcode VM.
 #[inline]
 pub fn is_fort_vm_address(addr: &[u8; 32]) -> bool {
-    *addr == FORT_VM_ADDRESS || *addr == FORT_VM_ADDRESS_LE
+    *addr == FORT_VM_ADDRESS
+        || *addr == FORT_VM_ADDRESS_LE
+        || *addr == LEGACY_EVM_VM_ADDRESS
+        || *addr == LEGACY_EVM_VM_ADDRESS_LE
 }
 
 /// Blocks per consensus epoch in Fortitude test execution (matches Maranaia default epoch length).
 pub const BLOCKS_PER_EPOCH: u64 = 1_000;
 
-/// Milliseconds per block in Fortitude test execution.
-pub const MS_PER_BLOCK: u64 = 2_000;
+/// Milliseconds per block in Fortitude test execution (matches production 300ms slot duration).
+pub const MS_PER_BLOCK: u64 = 300;
 
 /// Live cheatcode state attached to a Fortitude test VM execution.
 #[derive(Debug, Clone, Default)]
 pub struct CheatcodeState {
     /// Shielded FORT balances credited via `vm.dealShielded(tag, amount)` (and spent on deposits).
     pub shielded_balances: BTreeMap<[u8; 32], u128>,
-    /// Pending attached shielded deposit value for the next call (`dealShielded` / `expectShieldedDeposit`).
+    /// Pending attached shielded deposit value for the next call (`attachShieldedValue`).
     pub next_attached_value: Option<u128>,
-    /// One-shot caller tag prank for the next external call.
+    /// One-shot contract-scoped wallet prank seed (derives per-target `caller_tag` via KoalaBear Poseidon2).
+    pub next_prank_wallet_seed: Option<[u8; 32]>,
+    /// Persistent contract-scoped wallet prank seed active until `stopPrankWallet()`.
+    pub active_prank_wallet_seed: Option<[u8; 32]>,
+    /// One-shot raw caller tag prank for the next external call.
     pub next_prank_tag: Option<[u8; 32]>,
-    /// Persistent caller tag prank active until `stopPrankCallerTag()`.
+    /// Persistent raw caller tag prank active until `stopPrankCallerTag()`.
+    /// Bound to its first target contract to prevent EVM-style global `msg.sender` leakage across contracts.
     pub active_prank_tag: Option<[u8; 32]>,
+    /// Target contract bound to `active_prank_tag`.
+    pub active_prank_tag_target: Option<[u8; 32]>,
     /// Nullifiers spent during this test run (via `spendNullifier`, shielded mapping nullification, or notes).
     pub spent_nullifiers: BTreeSet<[u8; 32]>,
     /// Nullifiers expected to be spent before the test completes.
@@ -89,16 +115,50 @@ impl CheatcodeState {
         }
     }
 
-    /// Resolves and consumes one-shot prank if present, falling back to persistent prank or `default_tag`.
-    pub fn take_effective_caller_tag(&mut self, default_tag: [u8; 32]) -> [u8; 32] {
-        if let Some(one_shot) = self.next_prank_tag.take() {
-            return one_shot;
+    /// Resolves and consumes one-shot prank if present, falling back to persistent wallet prank,
+    /// single-contract raw tag prank, or `default_tag`.
+    ///
+    /// Enforces Fortitude's contract-scoped identity model:
+    /// - `prankWallet(seed)` / `startPrankWallet(seed)` derives a genuine distinct per-contract
+    ///   `caller_tag` via KoalaBear Poseidon2 for each `target_contract`.
+    /// - `startPrankCallerTag(rawTag)` rejects reuse of the same raw tag across different contracts
+    ///   (guiding developers to `startPrankWallet(bytes32 seed)`).
+    pub fn take_effective_caller_tag(
+        &mut self,
+        default_tag: [u8; 32],
+        target_contract: [u8; 32],
+    ) -> std::result::Result<[u8; 32], String> {
+        if let Some(seed) = self.next_prank_wallet_seed.take() {
+            return Ok(derive_wallet_caller_tag(&seed, &target_contract, None));
         }
-        self.active_prank_tag.unwrap_or(default_tag)
+        if let Some(one_shot) = self.next_prank_tag.take() {
+            return Ok(one_shot);
+        }
+        if let Some(seed) = self.active_prank_wallet_seed {
+            return Ok(derive_wallet_caller_tag(&seed, &target_contract, None));
+        }
+        if let Some(raw_tag) = self.active_prank_tag {
+            match self.active_prank_tag_target {
+                None => {
+                    self.active_prank_tag_target = Some(target_contract);
+                    return Ok(raw_tag);
+                }
+                Some(bound) if bound == target_contract => return Ok(raw_tag),
+                Some(_) => {
+                    return Err(
+                        "startPrankCallerTag cannot reuse a single raw tag across multiple \
+                         contracts on Fortitude (identities are contract-scoped); use \
+                         vm.startPrankWallet(bytes32 seed) instead"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        Ok(default_tag)
     }
 
     /// Verifies all deferred post-test expectations (`expectNullifierSpent`, `expectShieldedDeposit`,
-    /// `expectStateRoot`) against the final VM state.
+    /// `expectStateRoot`, `expectRevert`) against the final VM state.
     pub fn verify_postconditions(&self, final_state_root: [u8; 32]) -> Result<()> {
         for nf in &self.expected_nullifiers {
             if !self.spent_nullifiers.contains(nf) {
@@ -138,6 +198,10 @@ impl CheatcodeState {
 pub enum FortCheatcode {
     DealShielded { account: [u8; 32], amount: u128 },
     ShieldedBalance { account: [u8; 32] },
+    PrankWallet { seed: [u8; 32] },
+    StartPrankWallet { seed: [u8; 32] },
+    StopPrankWallet,
+    DeriveCallerTag { seed: [u8; 32], target_contract: [u8; 32] },
     PrankCallerTag { tag: [u8; 32] },
     StartPrankCallerTag { tag: [u8; 32] },
     StopPrankCallerTag,
@@ -206,7 +270,6 @@ pub fn decode_cheatcode(payload: &[u8]) -> Result<FortCheatcode> {
     let sel: [u8; 4] = payload[..4].try_into().unwrap();
     let args = &payload[4..];
 
-    // Support both `tag32` and `address` canonical selector aliases for developer ergonomics.
     if sel == fip4_selector("dealShielded(tag32,uint256)")
         || sel == fip4_selector("dealShielded(address,uint256)")
     {
@@ -219,6 +282,35 @@ pub fn decode_cheatcode(payload: &[u8]) -> Result<FortCheatcode> {
         || sel == fip4_selector("shieldedBalance(address)")
     {
         return Ok(FortCheatcode::ShieldedBalance { account: read_bytes32(args, 0)? });
+    }
+    if sel == fip4_selector("prankWallet(bytes32)") || sel == fip4_selector("prankWallet(tag32)") {
+        let seed = read_bytes32(args, 0)?;
+        if seed.iter().all(|&b| b == 0) {
+            bail!("prankWallet seed cannot be all-zero");
+        }
+        return Ok(FortCheatcode::PrankWallet { seed });
+    }
+    if sel == fip4_selector("startPrankWallet(bytes32)")
+        || sel == fip4_selector("startPrankWallet(tag32)")
+    {
+        let seed = read_bytes32(args, 0)?;
+        if seed.iter().all(|&b| b == 0) {
+            bail!("startPrankWallet seed cannot be all-zero");
+        }
+        return Ok(FortCheatcode::StartPrankWallet { seed });
+    }
+    if sel == fip4_selector("stopPrankWallet()") {
+        return Ok(FortCheatcode::StopPrankWallet);
+    }
+    if sel == fip4_selector("deriveCallerTag(bytes32,tag32)")
+        || sel == fip4_selector("deriveCallerTag(bytes32,address)")
+    {
+        let seed = read_bytes32(args, 0)?;
+        if seed.iter().all(|&b| b == 0) {
+            bail!("deriveCallerTag seed cannot be all-zero");
+        }
+        let target_contract = read_bytes32(args, 32)?;
+        return Ok(FortCheatcode::DeriveCallerTag { seed, target_contract });
     }
     if sel == fip4_selector("prankCallerTag(tag32)")
         || sel == fip4_selector("prankCallerTag(bytes32)")

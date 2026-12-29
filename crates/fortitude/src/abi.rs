@@ -4,10 +4,13 @@
 //! FIP-4 wire conventions:
 //! - Function selector: first 4 bytes of `SHA3-256(canonicalSignature)` (`0x00000000` for `init`)
 //! - Unsigned/signed integers (`uint8..256`, `int8..256`): exact-width little-endian bytes
-//! - `bool`: 1 byte (`0x00` or `0x01`)
-//! - `tag32` / `address` / `bytes32`: 32 raw bytes (`fort1...` decoded from Bech32m)
-//! - `bytes1..bytes32`: exact `N` raw bytes
+//! - `bool`: 1 byte (`0x00` or `0x01`; any byte > 1 is rejected)
+//! - `tag32` / `address` / `bytes32`: 32 raw bytes (strict 32-byte scoped `tag32` hex; raw `fort1...`
+//!   wallet addresses and 20-byte EVM addresses are rejected to prevent permanent token loss)
+//! - `bytes1..bytes32`: exact `N` raw bytes (no silent padding)
 //! - `bytes` / `string`: `u16` little-endian byte length prefix followed by raw bytes
+//! - `T[]`: `u16` little-endian element count followed by tightly packed FIP-4 elements
+//! - `T[N]`: `N` tightly packed FIP-4 elements
 //! - Trailing `zkProof` parameter on `shielded external` functions: `u32` little-endian length prefix
 
 use crate::address::FortAddress;
@@ -18,14 +21,17 @@ use sha3::{Digest, Sha3_256};
 
 /// Canonical FIP-4 4-byte SHA3-256 selector.
 pub fn fip4_selector(canonical_signature: &str) -> [u8; 4] {
+    if canonical_signature == "init" || canonical_signature.starts_with("init(") {
+        return [0, 0, 0, 0];
+    }
     let digest = Sha3_256::digest(canonical_signature.as_bytes());
     [digest[0], digest[1], digest[2], digest[3]]
 }
 
 /// Parses a signature string such as:
 /// - `"totalSupply()(uint256)"`
-/// - `"transfer(address,uint256)(bool)"`
-/// - `"balanceOf(tag32)(uint256)"`
+/// - `"transfer(tag32,uint256)(bool)"`
+/// - `"batch(uint64[],address[])"`
 /// - `"setNumber(uint256)"`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedSignature {
@@ -60,16 +66,14 @@ impl ParsedSignature {
         Ok(Self { name, inputs, outputs })
     }
 
-    /// Canonical FIP-4 signature string (`name(type1,type2)`).
-    /// Maps Solidity `address` to canonical Forlica `tag32` unless the user wrote `address`
-    /// explicitly in a `.sol` contract — callers can use [`Self::canonical_forlica_signature`]
-    /// or [`Self::raw_signature`].
+    /// Canonical Solidity-spelled signature string (`name(type1,type2)`).
     pub fn raw_signature(&self) -> String {
         let normalized: Vec<String> = self.inputs.iter().map(|t| canonical_type(t)).collect();
         format!("{}({})", self.name, normalized.join(","))
     }
 
-    /// Canonical Forlica FIP-4 signature matching `forc` (`address` -> `tag32`, `uint64` -> `u64`, etc.).
+    /// Canonical Forlica FIP-4 signature matching `forc` (`address` -> `tag32`, `uint64` -> `u64`,
+    /// recursively through `T[]`, `T[N]`, and tuples).
     pub fn canonical_forlica_signature(&self) -> String {
         let normalized: Vec<String> =
             self.inputs.iter().map(|t| canonical_fip4_type(t)).collect();
@@ -101,19 +105,22 @@ fn find_matching_paren(s: &str) -> Option<usize> {
     None
 }
 
-fn split_top_level_types(s: &str) -> Vec<String> {
+pub(crate) fn split_top_level_types(s: &str) -> Vec<String> {
     let trimmed = s.trim();
     if trimmed.is_empty() {
         return Vec::new();
     }
     let mut out = Vec::new();
-    let mut depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
     let mut start = 0usize;
     for (i, ch) in trimmed.char_indices() {
         match ch {
-            '(' => depth += 1,
-            ')' => depth = depth.saturating_sub(1),
-            ',' if depth == 0 => {
+            '(' => paren_depth += 1,
+            ')' => paren_depth = paren_depth.saturating_sub(1),
+            '[' => bracket_depth += 1,
+            ']' => bracket_depth = bracket_depth.saturating_sub(1),
+            ',' if paren_depth == 0 && bracket_depth == 0 => {
                 let part = trimmed[start..i].trim();
                 if !part.is_empty() {
                     out.push(strip_param_name(part));
@@ -131,15 +138,61 @@ fn split_top_level_types(s: &str) -> Vec<String> {
 }
 
 fn strip_param_name(part: &str) -> String {
+    let trimmed = part.trim();
+    // Preserve tuple types like "(uint256, tag32)[]".
+    if trimmed.starts_with('(') {
+        if let Some(close) = find_matching_paren(&trimmed[1..]) {
+            let after = &trimmed[close + 2..];
+            let suffix: String = after
+                .chars()
+                .take_while(|c| !c.is_whitespace())
+                .collect();
+            return format!("{}{suffix}", &trimmed[..close + 2]);
+        }
+    }
     // Allow inputs like "uint256 amount" or "tag32 memory to" while keeping "uint256".
-    let tokens: Vec<&str> = part.split_whitespace().collect();
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
     if tokens.is_empty() { String::new() } else { tokens[0].to_string() }
 }
 
-/// Normalizes Solidity/Forlica/FIP-4 integer aliases to canonical Solidity ABI names
-/// (`u64` -> `uint64`, `uint` -> `uint256`, `i64` -> `int64`, `int` -> `int256`).
+/// Splits an array suffix (`[]` or `[N]`) off a type string, returning `(inner, Option<N>)`.
+pub(crate) fn split_array_suffix(ty: &str) -> Option<(&str, Option<usize>)> {
+    let t = ty.trim();
+    if !t.ends_with(']') {
+        return None;
+    }
+    let open = t.rfind('[')?;
+    let inner = t[..open].trim();
+    let len_str = t[open + 1..t.len() - 1].trim();
+    if len_str.is_empty() {
+        Some((inner, None))
+    } else if let Ok(n) = len_str.parse::<usize>() {
+        Some((inner, Some(n)))
+    } else {
+        None
+    }
+}
+
+/// Normalizes Solidity/Forlica/FIP-4 integer aliases recursively to canonical Solidity ABI names
+/// (`u64` -> `uint64`, `uint` -> `uint256`, `u64[]` -> `uint64[]`, `(u64,i32)` -> `(uint64,int32)`).
 pub fn canonical_type(ty: &str) -> String {
-    match ty.trim() {
+    let t = ty.trim();
+    if let Some((inner, fixed_len)) = split_array_suffix(t) {
+        let norm_inner = canonical_type(inner);
+        return match fixed_len {
+            None => format!("{norm_inner}[]"),
+            Some(n) => format!("{norm_inner}[{n}]"),
+        };
+    }
+    if t.starts_with('(') && t.ends_with(')') {
+        let inner = &t[1..t.len() - 1];
+        let elems: Vec<String> = split_top_level_types(inner)
+            .into_iter()
+            .map(|e| canonical_type(&e))
+            .collect();
+        return format!("({})", elems.join(","));
+    }
+    match t {
         "uint" => "uint256".to_string(),
         "int" => "int256".to_string(),
         "u8" => "uint8".to_string(),
@@ -158,9 +211,26 @@ pub fn canonical_type(ty: &str) -> String {
     }
 }
 
-/// Normalizes a type string to `forc`'s exact canonical FIP-4 selector type spelling.
+/// Normalizes a type string recursively to `forc`'s exact canonical FIP-4 selector type spelling
+/// (`address` -> `tag32`, `uint64` -> `u64`, `uint64[]` -> `u64[]`, `address[]` -> `tag32[]`, etc.).
 pub fn canonical_fip4_type(ty: &str) -> String {
-    match canonical_type(ty).as_str() {
+    let t = ty.trim();
+    if let Some((inner, fixed_len)) = split_array_suffix(t) {
+        let norm_inner = canonical_fip4_type(inner);
+        return match fixed_len {
+            None => format!("{norm_inner}[]"),
+            Some(n) => format!("{norm_inner}[{n}]"),
+        };
+    }
+    if t.starts_with('(') && t.ends_with(')') {
+        let inner = &t[1..t.len() - 1];
+        let elems: Vec<String> = split_top_level_types(inner)
+            .into_iter()
+            .map(|e| canonical_fip4_type(&e))
+            .collect();
+        return format!("({})", elems.join(","));
+    }
+    match canonical_type(t).as_str() {
         "address" => "tag32".to_string(),
         "uint8" => "u8".to_string(),
         "uint16" => "u16".to_string(),
@@ -214,10 +284,119 @@ pub fn encode_args_into(
     Ok(())
 }
 
+/// Splits a bracketed array/tuple string (e.g. `"[1, 2, 3]"` or `"[]"`) into raw element strings.
+fn parse_delimited_items(val: &str, open: char, close: char) -> Result<Vec<String>> {
+    let trimmed = val.trim();
+    let inner = trimmed
+        .strip_prefix(open)
+        .and_then(|s| s.strip_suffix(close))
+        .ok_or_else(|| eyre!("expected `{open}...{close}` literal, got `{trimmed}`"))?
+        .trim();
+    if inner.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    let mut depth_bracket = 0usize;
+    let mut depth_paren = 0usize;
+    let mut in_quote: Option<char> = None;
+    let mut escaped = false;
+    let mut start = 0usize;
+    for (i, ch) in inner.char_indices() {
+        if let Some(q) = in_quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                in_quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => in_quote = Some(ch),
+            '[' => depth_bracket += 1,
+            ']' => depth_bracket = depth_bracket.saturating_sub(1),
+            '(' => depth_paren += 1,
+            ')' => depth_paren = depth_paren.saturating_sub(1),
+            ',' if depth_bracket == 0 && depth_paren == 0 => {
+                out.push(unquote_item(inner[start..i].trim()));
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if in_quote.is_some() || depth_bracket != 0 || depth_paren != 0 {
+        bail!("unbalanced delimiters in `{trimmed}`");
+    }
+    out.push(unquote_item(inner[start..].trim()));
+    Ok(out)
+}
+
+fn unquote_item(s: &str) -> String {
+    if s.len() >= 2
+        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
+    {
+        s[1..s.len() - 1].to_string()
+    } else {
+        s.to_string()
+    }
+}
+
 /// Encodes a single typed FIP-4 argument value into `out`.
 pub fn encode_value(ty: &str, raw: &str, u32_len_prefix: bool, out: &mut Vec<u8>) -> Result<()> {
     let ty = canonical_type(ty);
     let val = raw.trim();
+
+    // Dynamic (`T[]`) and fixed (`T[N]`) arrays.
+    if let Some((inner, fixed_len)) = split_array_suffix(&ty) {
+        let items = parse_delimited_items(val, '[', ']')?;
+        match fixed_len {
+            None => {
+                let count: u16 = items
+                    .len()
+                    .try_into()
+                    .map_err(|_| eyre!("array length {} exceeds FIP-4 u16 limit", items.len()))?;
+                out.extend_from_slice(&count.to_le_bytes());
+                for item in &items {
+                    encode_value(inner, item, false, out)?;
+                }
+            }
+            Some(expected) => {
+                if items.len() != expected {
+                    bail!(
+                        "fixed array `{ty}` expects exactly {expected} element(s), got {}",
+                        items.len()
+                    );
+                }
+                for item in &items {
+                    encode_value(inner, item, false, out)?;
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    // Tuple `(T1,T2,...)`.
+    if ty.starts_with('(') && ty.ends_with(')') {
+        let elem_types = split_top_level_types(&ty[1..ty.len() - 1]);
+        let items = if val.starts_with('(') {
+            parse_delimited_items(val, '(', ')')?
+        } else {
+            parse_delimited_items(val, '[', ']')?
+        };
+        if elem_types.len() != items.len() {
+            bail!(
+                "tuple `{ty}` expects {} element(s), got {}",
+                elem_types.len(),
+                items.len()
+            );
+        }
+        for (ety, item) in elem_types.iter().zip(items.iter()) {
+            encode_value(ety, item, false, out)?;
+        }
+        return Ok(());
+    }
+
     match ty.as_str() {
         "bool" => {
             let b = match val.to_ascii_lowercase().as_str() {
@@ -228,8 +407,10 @@ pub fn encode_value(ty: &str, raw: &str, u32_len_prefix: bool, out: &mut Vec<u8>
             out.push(b);
         }
         "tag32" | "address" => {
-            let addr = FortAddress::parse_flexible(val)?;
-            out.extend_from_slice(addr.as_bytes());
+            // Strict contract-scoped `tag32` enforcement: rejects raw `fort1...` Bech32m addresses
+            // and 20-byte EVM addresses to prevent permanent loss of FRC-20 / contract funds.
+            let tag = FortAddress::parse_tag32_strict(val)?;
+            out.extend_from_slice(tag.as_bytes());
         }
         "string" => {
             let bytes = val.as_bytes();
@@ -290,12 +471,14 @@ pub fn encode_value(ty: &str, raw: &str, u32_len_prefix: bool, out: &mut Vec<u8>
                 bail!("unsupported fixed bytes width `{ty}`");
             }
             let bytes = parse_hex_bytes(val)?;
-            if bytes.len() > n {
-                bail!("value `{val}` ({} bytes) exceeds `{ty}`", bytes.len());
+            if bytes.len() != n {
+                bail!(
+                    "fixed `{ty}` requires exactly {n} byte(s) ({} hex chars), got {} byte(s)",
+                    n * 2,
+                    bytes.len()
+                );
             }
-            let mut fixed = vec![0u8; n];
-            fixed[..bytes.len()].copy_from_slice(&bytes);
-            out.extend_from_slice(&fixed);
+            out.extend_from_slice(&bytes);
         }
         _ => bail!("unsupported FIP-4 type `{ty}`"),
     }
@@ -303,6 +486,7 @@ pub fn encode_value(ty: &str, raw: &str, u32_len_prefix: bool, out: &mut Vec<u8>
 }
 
 /// Decodes FIP-4 return bytes according to `types` into formatted human-readable strings.
+/// Fails closed if any unconsumed trailing bytes remain.
 pub fn decode_returns(types: &[String], data: &[u8]) -> Result<Vec<String>> {
     let mut cursor = 0usize;
     let mut out = Vec::with_capacity(types.len());
@@ -310,12 +494,47 @@ pub fn decode_returns(types: &[String], data: &[u8]) -> Result<Vec<String>> {
         let decoded = decode_value(ty, data, &mut cursor)?;
         out.push(decoded);
     }
+    if cursor != data.len() {
+        bail!(
+            "unexpected trailing bytes in FIP-4 return data: consumed {cursor} of {} bytes",
+            data.len()
+        );
+    }
     Ok(out)
 }
 
 /// Decodes a single FIP-4 value from `data[*cursor..]`, advancing `*cursor`.
 pub fn decode_value(ty: &str, data: &[u8], cursor: &mut usize) -> Result<String> {
     let ty = canonical_type(ty);
+
+    if let Some((inner, fixed_len)) = split_array_suffix(&ty) {
+        let count = match fixed_len {
+            None => {
+                if *cursor + 2 > data.len() {
+                    bail!("truncated FIP-4 `{ty}` length prefix at offset {}", *cursor);
+                }
+                let c = u16::from_le_bytes([data[*cursor], data[*cursor + 1]]) as usize;
+                *cursor += 2;
+                c
+            }
+            Some(n) => n,
+        };
+        let mut elems = Vec::with_capacity(count.min(1024));
+        for _ in 0..count {
+            elems.push(decode_value(inner, data, cursor)?);
+        }
+        return Ok(format!("[{}]", elems.join(", ")));
+    }
+
+    if ty.starts_with('(') && ty.ends_with(')') {
+        let elem_types = split_top_level_types(&ty[1..ty.len() - 1]);
+        let mut elems = Vec::with_capacity(elem_types.len());
+        for ety in &elem_types {
+            elems.push(decode_value(ety, data, cursor)?);
+        }
+        return Ok(format!("({})", elems.join(", ")));
+    }
+
     match ty.as_str() {
         "bool" => {
             if *cursor + 1 > data.len() {
@@ -323,7 +542,11 @@ pub fn decode_value(ty: &str, data: &[u8], cursor: &mut usize) -> Result<String>
             }
             let b = data[*cursor];
             *cursor += 1;
-            Ok(if b != 0 { "true".to_string() } else { "false".to_string() })
+            match b {
+                0 => Ok("false".to_string()),
+                1 => Ok("true".to_string()),
+                other => bail!("invalid FIP-4 bool byte {other:#04x} (expected 0x00 or 0x01)"),
+            }
         }
         "tag32" | "address" => {
             if *cursor + 32 > data.len() {
@@ -332,11 +555,7 @@ pub fn decode_value(ty: &str, data: &[u8], cursor: &mut usize) -> Result<String>
             let mut arr = [0u8; 32];
             arr.copy_from_slice(&data[*cursor..*cursor + 32]);
             *cursor += 32;
-            if ty == "address" {
-                Ok(FortAddress(arr).to_bech32m())
-            } else {
-                Ok(format!("0x{}", hex::encode(arr)))
-            }
+            Ok(format!("0x{}", hex::encode(arr)))
         }
         "string" => {
             if *cursor + 2 > data.len() {
@@ -347,7 +566,8 @@ pub fn decode_value(ty: &str, data: &[u8], cursor: &mut usize) -> Result<String>
             if *cursor + len > data.len() {
                 bail!("truncated FIP-4 string payload (need {len} bytes)");
             }
-            let s = String::from_utf8_lossy(&data[*cursor..*cursor + len]).into_owned();
+            let s = std::str::from_utf8(&data[*cursor..*cursor + len])
+                .map_err(|e| eyre!("invalid UTF-8 in FIP-4 string return: {e}"))?;
             *cursor += len;
             Ok(format!("\"{s}\""))
         }
@@ -368,9 +588,15 @@ pub fn decode_value(ty: &str, data: &[u8], cursor: &mut usize) -> Result<String>
             let bits: usize = ty["uint".len()..]
                 .parse()
                 .map_err(|_| eyre!("unsupported unsigned integer type `{ty}`"))?;
+            if bits == 0 || bits > 256 || !bits.is_multiple_of(8) {
+                bail!("unsupported unsigned integer width `{ty}`");
+            }
             let nbytes = bits / 8;
             if *cursor + nbytes > data.len() {
-                bail!("truncated FIP-4 {ty} return (need {nbytes} bytes, have {})", data.len() - *cursor);
+                bail!(
+                    "truncated FIP-4 {ty} return (need {nbytes} bytes, have {})",
+                    data.len() - *cursor
+                );
             }
             let mut full = [0u8; 32];
             full[..nbytes].copy_from_slice(&data[*cursor..*cursor + nbytes]);
@@ -381,9 +607,15 @@ pub fn decode_value(ty: &str, data: &[u8], cursor: &mut usize) -> Result<String>
             let bits: usize = ty["int".len()..]
                 .parse()
                 .map_err(|_| eyre!("unsupported signed integer type `{ty}`"))?;
+            if bits == 0 || bits > 256 || !bits.is_multiple_of(8) {
+                bail!("unsupported signed integer width `{ty}`");
+            }
             let nbytes = bits / 8;
             if *cursor + nbytes > data.len() {
-                bail!("truncated FIP-4 {ty} return (need {nbytes} bytes, have {})", data.len() - *cursor);
+                bail!(
+                    "truncated FIP-4 {ty} return (need {nbytes} bytes, have {})",
+                    data.len() - *cursor
+                );
             }
             let slice = &data[*cursor..*cursor + nbytes];
             *cursor += nbytes;
@@ -393,6 +625,9 @@ pub fn decode_value(ty: &str, data: &[u8], cursor: &mut usize) -> Result<String>
             let n: usize = ty["bytes".len()..]
                 .parse()
                 .map_err(|_| eyre!("unsupported fixed bytes type `{ty}`"))?;
+            if n == 0 || n > 32 {
+                bail!("unsupported fixed bytes width `{ty}`");
+            }
             if *cursor + n > data.len() {
                 bail!("truncated FIP-4 {ty} return");
             }
@@ -467,7 +702,6 @@ fn parse_i256_le(raw: &str, bits: usize) -> Result<[u8; 32]> {
     let nbytes = bits / 8;
     if let Some(rest) = s.strip_prefix('-') {
         let mag = parse_u256_le(rest)?;
-        // Two's complement negate over nbytes
         let mut out = [0xffu8; 32];
         let mut carry = 1u16;
         for i in 0..nbytes {
@@ -475,7 +709,6 @@ fn parse_i256_le(raw: &str, bits: usize) -> Result<[u8; 32]> {
             out[i] = (inv & 0xff) as u8;
             carry = inv >> 8;
         }
-        // Check sign bit is 1 unless zero
         let is_zero = mag[..nbytes].iter().all(|&b| b == 0);
         if !is_zero && (out[nbytes - 1] & 0x80) == 0 {
             bail!("signed integer `{raw}` underflows int{bits}");
@@ -512,7 +745,8 @@ pub fn u256_le_to_decimal(le: &[u8; 32]) -> String {
     digits.iter().rev().collect()
 }
 
-fn i256_le_to_decimal(le: &[u8]) -> String {
+/// Formats `N`-byte little-endian signed two's-complement integer as base-10 decimal.
+pub fn i256_le_to_decimal(le: &[u8]) -> String {
     if le.is_empty() {
         return "0".to_string();
     }
@@ -569,24 +803,33 @@ pub struct ForcAbiParam {
     pub ty: String,
 }
 
+fn map_forc_ty_to_alloy(t: &str) -> String {
+    let trimmed = t.trim();
+    if let Some((inner, fixed_len)) = split_array_suffix(trimmed) {
+        let mapped = map_forc_ty_to_alloy(inner);
+        return match fixed_len {
+            None => format!("{mapped}[]"),
+            Some(n) => format!("{mapped}[{n}]"),
+        };
+    }
+    match trimmed {
+        "tag32" => "bytes32".to_string(),
+        other => canonical_type(other),
+    }
+}
+
 /// Converts a `forc` FIP-4 ABI into a Foundry-compatible [`JsonAbi`] (mapping `tag32` -> `bytes32`
 /// for Alloy ABI compatibility while preserving exact Forlica FIP-4 selectors in artifact metadata).
 pub fn forc_abi_to_json_abi(abi: &ForcAbi) -> JsonAbi {
     let mut json_abi = JsonAbi::new();
     for entry in &abi.entries {
-        let map_ty = |t: &str| -> String {
-            match t.trim() {
-                "tag32" => "bytes32".to_string(),
-                other => canonical_type(other),
-            }
-        };
         match entry.kind.as_str() {
             "constructor" => {
                 let inputs = entry
                     .inputs
                     .iter()
                     .map(|p| Param {
-                        ty: map_ty(&p.ty),
+                        ty: map_forc_ty_to_alloy(&p.ty),
                         name: p.name.clone(),
                         components: Vec::new(),
                         internal_type: Some(alloy_json_abi::InternalType::Other {
@@ -595,14 +838,15 @@ pub fn forc_abi_to_json_abi(abi: &ForcAbi) -> JsonAbi {
                         }),
                     })
                     .collect();
-                json_abi.constructor = Some(Constructor { inputs, state_mutability: StateMutability::NonPayable });
+                json_abi.constructor =
+                    Some(Constructor { inputs, state_mutability: StateMutability::NonPayable });
             }
             "event" => {
                 let inputs = entry
                     .inputs
                     .iter()
                     .map(|p| EventParam {
-                        ty: map_ty(&p.ty),
+                        ty: map_forc_ty_to_alloy(&p.ty),
                         name: p.name.clone(),
                         indexed: false,
                         components: Vec::new(),
@@ -615,7 +859,7 @@ pub fn forc_abi_to_json_abi(abi: &ForcAbi) -> JsonAbi {
                     anonymous: false,
                 });
             }
-            "function" => {
+            "function" | "shielded_function" => {
                 let state_mutability = match entry.mutability.to_ascii_lowercase().as_str() {
                     "pure" => StateMutability::Pure,
                     "view" => StateMutability::View,
@@ -626,7 +870,7 @@ pub fn forc_abi_to_json_abi(abi: &ForcAbi) -> JsonAbi {
                     .inputs
                     .iter()
                     .map(|p| Param {
-                        ty: map_ty(&p.ty),
+                        ty: map_forc_ty_to_alloy(&p.ty),
                         name: p.name.clone(),
                         components: Vec::new(),
                         internal_type: Some(alloy_json_abi::InternalType::Other {
@@ -639,7 +883,7 @@ pub fn forc_abi_to_json_abi(abi: &ForcAbi) -> JsonAbi {
                     .outputs
                     .iter()
                     .map(|p| Param {
-                        ty: map_ty(&p.ty),
+                        ty: map_forc_ty_to_alloy(&p.ty),
                         name: p.name.clone(),
                         components: Vec::new(),
                         internal_type: Some(alloy_json_abi::InternalType::Other {
@@ -668,8 +912,8 @@ mod tests {
     #[test]
     fn fip4_encode_decode_roundtrip() {
         let sig = ParsedSignature::parse("transfer(tag32,uint256)(bool)").unwrap();
-        let recipient = FortAddress([0x11u8; 32]).to_bech32m();
-        let encoded = encode_call(&sig, &[recipient, "1000000000".to_string()]).unwrap();
+        let recipient_tag32 = format!("0x{}", hex::encode([0x11u8; 32]));
+        let encoded = encode_call(&sig, &[recipient_tag32, "1000000000".to_string()]).unwrap();
         assert_eq!(&encoded[..4], &fip4_selector("transfer(tag32,uint256)"));
         assert_eq!(encoded.len(), 4 + 32 + 32);
         assert_eq!(&encoded[4..36], &[0x11u8; 32]);
@@ -683,5 +927,65 @@ mod tests {
         encode_value("int64", "-42", false, &mut out).unwrap();
         let decoded = decode_returns(&["int64".to_string()], &out).unwrap();
         assert_eq!(decoded, vec!["-42"]);
+    }
+
+    #[test]
+    fn foundry_008_rejects_raw_fort1_and_20_byte_evm_for_tag32() {
+        let bech32 = FortAddress([0x11u8; 32]).to_bech32m();
+        let mut out = Vec::new();
+        assert!(encode_value("tag32", &bech32, false, &mut out).is_err());
+        assert!(encode_value("address", &bech32, false, &mut out).is_err());
+        assert!(
+            encode_value("tag32", "0x0000000000000000000000000000000000000001", false, &mut out)
+                .is_err()
+        );
+        assert!(
+            encode_value(
+                "address",
+                "0x0000000000000000000000000000000000000001",
+                false,
+                &mut out
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn foundry_008_strict_bool_bytes_n_trailing_bytes_and_arrays() {
+        // Strict bool rejects byte > 1
+        let mut cursor = 0;
+        assert!(decode_value("bool", &[2], &mut cursor).is_err());
+        cursor = 0;
+        assert_eq!(decode_value("bool", &[0], &mut cursor).unwrap(), "false");
+        cursor = 0;
+        assert_eq!(decode_value("bool", &[1], &mut cursor).unwrap(), "true");
+
+        // Trailing bytes rejected
+        assert!(decode_returns(&["bool".to_string()], &[1, 0]).is_err());
+
+        // Short bytesN rejected (no silent right-padding)
+        let mut out = Vec::new();
+        assert!(encode_value("bytes4", "0x1234", false, &mut out).is_err());
+        encode_value("bytes4", "0x12345678", false, &mut out).unwrap();
+        assert_eq!(out, vec![0x12, 0x34, 0x56, 0x78]);
+
+        // Recursive canonical_fip4_type for arrays
+        let sig = ParsedSignature::parse("batch(uint64[],address[])(uint64[])").unwrap();
+        assert_eq!(sig.canonical_forlica_signature(), "batch(u64[],tag32[])");
+
+        // Dynamic array roundtrip
+        let tag_a = format!("0x{}", hex::encode([0xAAu8; 32]));
+        let tag_b = format!("0x{}", hex::encode([0xBBu8; 32]));
+        let call = encode_call(
+            &sig,
+            &["[10, 20, 30]".to_string(), format!("[{tag_a}, {tag_b}]")],
+        )
+        .unwrap();
+        assert_eq!(&call[..4], &fip4_selector("batch(u64[],tag32[])"));
+        // Decode back the two array arguments
+        let decoded =
+            decode_returns(&["uint64[]".to_string(), "tag32[]".to_string()], &call[4..]).unwrap();
+        assert_eq!(decoded[0], "[10, 20, 30]");
+        assert_eq!(decoded[1], format!("[{tag_a}, {tag_b}]"));
     }
 }

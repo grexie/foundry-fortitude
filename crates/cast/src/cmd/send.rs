@@ -114,6 +114,11 @@ pub struct SendTxArgs {
     #[arg(long, value_name = "WALLET", env = "FORT_WALLET")]
     wallet: Option<String>,
 
+    /// Optional spendable shielded note leaf index for `fort call` (auto-discovered via `fort scan` if omitted).
+    #[cfg(feature = "fortitude")]
+    #[arg(long, value_name = "INDEX", env = "FORT_LEAF_INDEX")]
+    leaf_index: Option<u64>,
+
     /// Use contract-scoped pseudonym (`tag32`) instead of a fresh one-time caller tag on Fortitude.
     #[cfg(feature = "fortitude")]
     #[arg(long)]
@@ -162,6 +167,8 @@ impl SendTxArgs {
             #[cfg(feature = "fortitude")]
             wallet: None,
             #[cfg(feature = "fortitude")]
+            leaf_index: None,
+            #[cfg(feature = "fortitude")]
             scoped: false,
         }
     }
@@ -204,6 +211,7 @@ impl SendTxArgs {
                 &root,
                 &rpc_url,
                 self.wallet.as_deref(),
+                self.leaf_index,
                 &to,
                 sig_or_data,
                 &self.args,
@@ -278,6 +286,8 @@ impl SendTxArgs {
             network: None,
             #[cfg(feature = "fortitude")]
             wallet: None,
+            #[cfg(feature = "fortitude")]
+            leaf_index: None,
             #[cfg(feature = "fortitude")]
             scoped: false,
         };

@@ -1,12 +1,17 @@
-//! Native Forlica test & property fuzzing runner (`forge test --network fortitude`).
+//! Native Forlica test, property fuzzing, and stateful invariant runner (`forge test --network fortitude`).
 
 use crate::{
-    abi::{ForcAbiEntry, encode_value},
+    abi::{
+        ForcAbiEntry, canonical_type, encode_value, i256_le_to_decimal, split_array_suffix,
+        split_top_level_types, u256_le_to_decimal,
+    },
     compiler::{CompiledForlicaContract, ForcSettings, compile_forlica_file, discover_forlica_sources},
     vm::{CallFrame, DEFAULT_TEST_FUEL, ExecOutcome, FortitudeVm, WorldState},
 };
-use eyre::Result;
+use eyre::{Context, Result};
+use globset::{Glob, GlobMatcher};
 use rand::{Rng, SeedableRng, rngs::StdRng};
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::{
     path::PathBuf,
@@ -64,10 +69,57 @@ pub struct FortTestSuiteSummary {
     pub duration_ms: f64,
 }
 
-/// Discovers, compiles, and runs all matching Forlica `.for` test suites (unit + `testFuzz_*`)
-/// in-process using [`FortitudeVm`] with full Fortitude cheatcodes enabled.
+fn compile_regex_filter(label: &str, pattern: Option<&str>) -> Result<Option<Regex>> {
+    pattern
+        .map(|pat| {
+            Regex::new(pat)
+                .map_err(|e| eyre::eyre!("invalid regex for `{label}` filter `{pat}`: {e}"))
+        })
+        .transpose()
+}
+
+fn compile_path_filter(pattern: Option<&str>) -> Result<Option<GlobMatcher>> {
+    pattern
+        .map(|pat| {
+            // Support both exact globs (e.g. `test/*.t.for`, `**/Counter.t.for`) and plain
+            // path prefixes/substrings when no glob metacharacters are present.
+            let has_glob = pat.contains(['*', '?', '[', '{']);
+            let glob_pat = if has_glob { pat.to_string() } else { format!("*{pat}*") };
+            Glob::new(&glob_pat)
+                .map(|g| g.compile_matcher())
+                .wrap_err_with(|| format!("invalid glob for `--match-path` filter: `{pat}`"))
+        })
+        .transpose()
+}
+
+fn is_test_entry(name: &str) -> bool {
+    name.starts_with("test") || name.starts_with("Test")
+}
+
+fn is_invariant_entry(name: &str) -> bool {
+    name.starts_with("invariant") || name.starts_with("Invariant")
+}
+
+fn is_handler_candidate(e: &ForcAbiEntry) -> bool {
+    e.kind == "function"
+        && e.name != "setUp"
+        && e.name != "initVm"
+        && !is_test_entry(&e.name)
+        && !is_invariant_entry(&e.name)
+        && !e.name.starts_with("assert")
+        && !matches!(e.mutability.as_str(), "view" | "pure")
+}
+
+/// Discovers, compiles, and runs all matching Forlica `.for` test suites (unit, `testFuzz_*`,
+/// and `invariant*`) in-process using [`FortitudeVm`] with full Fortitude cheatcodes enabled.
 pub async fn run_forlica_tests(cfg: FortTestConfig) -> Result<FortTestSuiteSummary> {
     let suite_start = Instant::now();
+
+    let match_test_re = compile_regex_filter("--match-test", cfg.match_test.as_deref())?;
+    let match_contract_re = compile_regex_filter("--match-contract", cfg.match_contract.as_deref())?;
+    let match_path_glob = compile_path_filter(cfg.match_path.as_deref())?;
+    let any_filter = match_test_re.is_some() || match_contract_re.is_some() || match_path_glob.is_some();
+
     let vm = FortitudeVm::new()?;
 
     // Compile both `src/` (for `vm.deployArtifact(...)`) and `test/` contracts.
@@ -82,18 +134,19 @@ pub async fn run_forlica_tests(cfg: FortTestConfig) -> Result<FortTestSuiteSumma
     let mut test_contracts: Vec<CompiledForlicaContract> = Vec::new();
     for abs in all_sources {
         let rel = abs.strip_prefix(&cfg.project_root).unwrap_or(&abs).to_path_buf();
+        let rel_norm = rel.to_string_lossy().replace('\\', "/");
         let compiled_list =
             compile_forlica_file(&cfg.project_root, &abs, &rel, &cfg.settings, None)?;
         for c in compiled_list {
             vm.register_artifact(c.clone());
             if c.is_test {
-                if let Some(ref mp) = cfg.match_path
-                    && !rel.to_string_lossy().contains(mp)
+                if let Some(ref glob) = match_path_glob
+                    && !glob.is_match(&rel_norm)
                 {
                     continue;
                 }
-                if let Some(ref mc) = cfg.match_contract
-                    && !c.contract_name.contains(mc)
+                if let Some(ref re) = match_contract_re
+                    && !re.is_match(&c.contract_name)
                 {
                     continue;
                 }
@@ -114,17 +167,19 @@ pub async fn run_forlica_tests(cfg: FortTestConfig) -> Result<FortTestSuiteSumma
             .iter()
             .find(|e| e.kind == "function" && e.name == "setUp" && e.inputs.is_empty());
 
+        let handlers: Vec<&ForcAbiEntry> =
+            tc.abi.entries.iter().filter(|e| is_handler_candidate(e)).collect();
+
         let tests: Vec<&ForcAbiEntry> = tc
             .abi
             .entries
             .iter()
             .filter(|e| {
                 e.kind == "function"
-                    && (e.name.starts_with("test") || e.name.starts_with("Test"))
-                    && cfg
-                        .match_test
-                        .as_deref()
-                        .is_none_or(|pat| e.name.contains(pat) || e.signature.contains(pat))
+                    && (is_test_entry(&e.name) || is_invariant_entry(&e.name))
+                    && match_test_re
+                        .as_ref()
+                        .is_none_or(|re| re.is_match(&e.name) || re.is_match(&e.signature))
             })
             .collect();
 
@@ -144,10 +199,17 @@ pub async fn run_forlica_tests(cfg: FortTestConfig) -> Result<FortTestSuiteSumma
 
         for entry in tests {
             let t0 = Instant::now();
-            let is_fuzz = !entry.inputs.is_empty();
-            let runs = if is_fuzz { cfg.fuzz_runs.max(1) } else { 1 };
+            let is_invariant = is_invariant_entry(&entry.name);
+            let is_fuzz = !is_invariant && !entry.inputs.is_empty();
+            let runs = if is_fuzz {
+                cfg.fuzz_runs.max(1)
+            } else if is_invariant && !handlers.is_empty() {
+                cfg.fuzz_runs.clamp(1, 32)
+            } else {
+                1
+            };
             let expect_fail =
-                entry.name.starts_with("testFail") || entry.name.starts_with("test_fail");
+                !is_invariant && (entry.name.starts_with("testFail") || entry.name.starts_with("test_fail"));
             let sel = parse_selector(&entry.selector);
             let mut rng = StdRng::seed_from_u64(cfg.fuzz_seed);
 
@@ -155,25 +217,15 @@ pub async fn run_forlica_tests(cfg: FortTestConfig) -> Result<FortTestSuiteSumma
             let mut total_fuel = 0u64;
             let mut fail_reason: Option<String> = None;
 
-            if let Some(selector) = sel {
+            if is_invariant && !entry.inputs.is_empty() {
+                case_ok = false;
+                fail_reason = Some(format!(
+                    "invariant function `{}` must take 0 arguments, found {}",
+                    entry.name,
+                    entry.inputs.len()
+                ));
+            } else if let Some(selector) = sel {
                 for run_idx in 0..runs {
-                    let mut payload = selector.to_vec();
-                    let mut fuzz_args_dbg = Vec::new();
-                    if is_fuzz {
-                        for p in &entry.inputs {
-                            let val = generate_fuzz_value(&p.ty, run_idx, &mut rng);
-                            fuzz_args_dbg.push(format!("{}={val}", p.ty));
-                            if let Err(e) = encode_value(&p.ty, &val, false, &mut payload) {
-                                case_ok = false;
-                                fail_reason = Some(format!("fuzz encode error: {e}"));
-                                break;
-                            }
-                        }
-                        if !case_ok {
-                            break;
-                        }
-                    }
-
                     let world = Arc::new(Mutex::new(WorldState::new()));
                     let caller_tag = [0xAAu8; 32];
                     let init_payload = if init_entry.is_some() { Some(vec![0, 0, 0, 0]) } else { None };
@@ -217,6 +269,145 @@ pub async fn run_forlica_tests(cfg: FortTestConfig) -> Result<FortTestSuiteSumma
                             total_fuel += fuel_used;
                             case_ok = false;
                             fail_reason = Some(format!("setUp() reverted: {reason}"));
+                            break;
+                        }
+                    }
+
+                    if is_invariant {
+                        // Step 1: check invariant immediately after setUp().
+                        let inv_res = vm
+                            .execute_call(
+                                world.clone(),
+                                CallFrame {
+                                    contract_address: test_addr.0,
+                                    caller_tag,
+                                    disclosed_value: None,
+                                    attached_value_commitment: [0u8; 32],
+                                    is_static: false,
+                                    depth: 0,
+                                },
+                                selector.to_vec(),
+                                cfg.fuel_limit,
+                            )
+                            .await?;
+                        match inv_res {
+                            ExecOutcome::Success { fuel_used, .. } => {
+                                total_fuel += fuel_used;
+                            }
+                            ExecOutcome::Reverted { reason, fuel_used } => {
+                                total_fuel += fuel_used;
+                                case_ok = false;
+                                fail_reason = Some(format!("invariant violated after setUp(): {reason}"));
+                                break;
+                            }
+                        }
+
+                        // Step 2: if stateful handler functions exist on the contract, run a random
+                        // call sequence and re-check the invariant after every successful step.
+                        if !handlers.is_empty() {
+                            const MAX_INVARIANT_DEPTH: usize = 8;
+                            let mut call_trace = Vec::new();
+                            for step in 0..MAX_INVARIANT_DEPTH {
+                                let h_idx = rng.random_range(0..handlers.len());
+                                let handler = handlers[h_idx];
+                                let Some(h_sel) = parse_selector(&handler.selector) else {
+                                    continue;
+                                };
+                                let mut h_payload = h_sel.to_vec();
+                                let mut h_args_dbg = Vec::new();
+                                let mut encode_ok = true;
+                                for p in &handler.inputs {
+                                    let val = generate_fuzz_value(&p.ty, run_idx + step as u32, &mut rng);
+                                    h_args_dbg.push(format!("{}={val}", p.ty));
+                                    if encode_value(&p.ty, &val, false, &mut h_payload).is_err() {
+                                        encode_ok = false;
+                                        break;
+                                    }
+                                }
+                                if !encode_ok {
+                                    continue;
+                                }
+                                let h_res = vm
+                                    .execute_call(
+                                        world.clone(),
+                                        CallFrame {
+                                            contract_address: test_addr.0,
+                                            caller_tag,
+                                            disclosed_value: None,
+                                            attached_value_commitment: [0u8; 32],
+                                            is_static: false,
+                                            depth: 0,
+                                        },
+                                        h_payload,
+                                        cfg.fuel_limit,
+                                    )
+                                    .await?;
+                                if let ExecOutcome::Success { fuel_used, .. } = h_res {
+                                    total_fuel += fuel_used;
+                                    call_trace.push(format!("{}({})", handler.name, h_args_dbg.join(", ")));
+                                    let check_res = vm
+                                        .execute_call(
+                                            world.clone(),
+                                            CallFrame {
+                                                contract_address: test_addr.0,
+                                                caller_tag,
+                                                disclosed_value: None,
+                                                attached_value_commitment: [0u8; 32],
+                                                is_static: false,
+                                                depth: 0,
+                                            },
+                                            selector.to_vec(),
+                                            cfg.fuel_limit,
+                                        )
+                                        .await?;
+                                    match check_res {
+                                        ExecOutcome::Success { fuel_used, .. } => {
+                                            total_fuel += fuel_used;
+                                        }
+                                        ExecOutcome::Reverted { reason, fuel_used } => {
+                                            total_fuel += fuel_used;
+                                            case_ok = false;
+                                            fail_reason = Some(format!(
+                                                "invariant violated: {reason} (sequence: [{}])",
+                                                call_trace.join(" -> ")
+                                            ));
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if !case_ok {
+                                break;
+                            }
+                        }
+
+                        let post_res = {
+                            let w = world.lock().unwrap();
+                            let root = w.compute_state_root();
+                            w.cheatcodes.verify_postconditions(root)
+                        };
+                        if let Err(e) = post_res {
+                            case_ok = false;
+                            fail_reason = Some(e.to_string());
+                            break;
+                        }
+                        continue;
+                    }
+
+                    // Standard unit or fuzz test execution.
+                    let mut payload = selector.to_vec();
+                    let mut fuzz_args_dbg = Vec::new();
+                    if is_fuzz {
+                        for p in &entry.inputs {
+                            let val = generate_fuzz_value(&p.ty, run_idx, &mut rng);
+                            fuzz_args_dbg.push(format!("{}={val}", p.ty));
+                            if let Err(e) = encode_value(&p.ty, &val, false, &mut payload) {
+                                case_ok = false;
+                                fail_reason = Some(format!("fuzz encode error: {e}"));
+                                break;
+                            }
+                        }
+                        if !case_ok {
                             break;
                         }
                     }
@@ -288,7 +479,7 @@ pub async fn run_forlica_tests(cfg: FortTestConfig) -> Result<FortTestSuiteSumma
 
             if !cfg.json {
                 let tag = if case_ok { "[PASS]" } else { "[FAIL]" };
-                let fuzz_info = if is_fuzz {
+                let fuzz_info = if is_fuzz || (is_invariant && !handlers.is_empty()) {
                     format!(" (runs: {runs}, avg fuel: {avg_fuel})")
                 } else {
                     format!(" (fuel: {avg_fuel})")
@@ -305,12 +496,19 @@ pub async fn run_forlica_tests(cfg: FortTestConfig) -> Result<FortTestSuiteSumma
                 name: entry.name.clone(),
                 signature: entry.signature.clone(),
                 passed: case_ok,
-                fuzz_runs: is_fuzz.then_some(runs),
+                fuzz_runs: (is_fuzz || (is_invariant && !handlers.is_empty())).then_some(runs),
                 fuel_used: avg_fuel,
                 duration_ms: dur_ms,
                 reason: fail_reason,
             });
         }
+    }
+
+    if any_filter && results.is_empty() && !cfg.json {
+        eprintln!(
+            "Warning: no Fortitude tests matched filters (match_test={:?}, match_contract={:?}, match_path={:?})",
+            cfg.match_test, cfg.match_contract, cfg.match_path
+        );
     }
 
     let summary = FortTestSuiteSummary {
@@ -341,58 +539,253 @@ fn parse_selector(sel: &str) -> Option<[u8; 4]> {
     <[u8; 4]>::try_from(bytes.as_slice()).ok()
 }
 
-fn generate_fuzz_value(ty: &str, run_idx: u32, rng: &mut StdRng) -> String {
-    let ty = crate::abi::canonical_type(ty);
+/// Generates boundary + full-width pseudo-random fuzz values covering the full Forlica/FIP-4
+/// type space (`bool`, `tag32`, `bytes1..bytes32`, `bytes`, `string`, `uint8..uint256`,
+/// `int8..int256`, `T[]`, `T[N]`, and tuples).
+pub fn generate_fuzz_value(ty: &str, run_idx: u32, rng: &mut StdRng) -> String {
+    let ty = canonical_type(ty);
+
+    // Dynamic (`T[]`) and fixed (`T[N]`) arrays.
+    if let Some((inner, fixed_len)) = split_array_suffix(&ty) {
+        let len = match fixed_len {
+            Some(n) => n,
+            None => match run_idx {
+                0 => 0,
+                1 => 1,
+                _ => rng.random_range(0..=4),
+            },
+        };
+        let items: Vec<String> = (0..len)
+            .map(|i| {
+                let v = generate_fuzz_value(inner, run_idx.wrapping_add(i as u32), rng);
+                if inner == "string" { format!("\"{v}\"") } else { v }
+            })
+            .collect();
+        return format!("[{}]", items.join(","));
+    }
+
+    // Tuples `(T1,T2,...)`.
+    if ty.starts_with('(') && ty.ends_with(')') {
+        let elems = split_top_level_types(&ty[1..ty.len() - 1]);
+        let items: Vec<String> = elems
+            .iter()
+            .enumerate()
+            .map(|(i, ety)| {
+                let v = generate_fuzz_value(ety, run_idx.wrapping_add(i as u32), rng);
+                if canonical_type(ety) == "string" { format!("\"{v}\"") } else { v }
+            })
+            .collect();
+        return format!("({})", items.join(","));
+    }
+
     match ty.as_str() {
-        "bool" => if run_idx == 0 { "false" } else if run_idx == 1 { "true" } else if rng.random_bool(0.5) { "true" } else { "false" }.to_string(),
-        "tag32" | "address" | "bytes32" => {
+        "bool" => match run_idx {
+            0 => "false".to_string(),
+            1 => "true".to_string(),
+            _ => if rng.random_bool(0.5) { "true" } else { "false" }.to_string(),
+        },
+        "tag32" | "address" => {
             let mut b = [0u8; 32];
-            if run_idx > 0 {
-                rng.fill(&mut b);
+            match run_idx {
+                0 => {}
+                1 => b.fill(0xff),
+                _ => rng.fill(&mut b),
             }
             format!("0x{}", hex::encode(b))
         }
-        "uint8" => match run_idx {
-            0 => "0".to_string(),
-            1 => u8::MAX.to_string(),
-            _ => rng.random::<u8>().to_string(),
+        "bytes" => match run_idx {
+            0 => "0x".to_string(),
+            1 => "0x00".to_string(),
+            2 => "0xff".to_string(),
+            _ => {
+                let len = rng.random_range(1..=64);
+                let mut buf = vec![0u8; len];
+                rng.fill(buf.as_mut_slice());
+                format!("0x{}", hex::encode(buf))
+            }
         },
-        "uint16" => match run_idx {
-            0 => "0".to_string(),
-            1 => u16::MAX.to_string(),
-            _ => rng.random::<u16>().to_string(),
+        "string" => match run_idx {
+            0 => String::new(),
+            1 => "a".to_string(),
+            2 => "fortitude".to_string(),
+            _ => {
+                const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_- ";
+                let len = rng.random_range(1..=32);
+                (0..len)
+                    .map(|_| ALPHABET[rng.random_range(0..ALPHABET.len())] as char)
+                    .collect()
+            }
         },
-        "uint32" => match run_idx {
-            0 => "0".to_string(),
-            1 => u32::MAX.to_string(),
-            _ => rng.random::<u32>().to_string(),
-        },
-        "uint64" => match run_idx {
-            0 => "0".to_string(),
-            1 => u64::MAX.to_string(),
-            _ => rng.random::<u64>().to_string(),
-        },
-        "uint128" => match run_idx {
-            0 => "0".to_string(),
-            1 => u64::MAX.to_string(),
-            _ => rng.random::<u128>().to_string(),
-        },
-        "uint256" | "uint" => match run_idx {
-            0 => "0".to_string(),
-            1 => "1".to_string(),
-            2 => u64::MAX.to_string(),
-            _ => rng.random::<u128>().to_string(),
-        },
-        "int64" => match run_idx {
-            0 => "0".to_string(),
-            1 => "-1".to_string(),
-            _ => rng.random::<i64>().to_string(),
-        },
-        "int256" | "int" => match run_idx {
-            0 => "0".to_string(),
-            1 => "-1".to_string(),
-            _ => rng.random::<i128>().to_string(),
-        },
+        _ if ty.starts_with("bytes") => {
+            if let Ok(n) = ty["bytes".len()..].parse::<usize>()
+                && (1..=32).contains(&n)
+            {
+                let mut buf = vec![0u8; n];
+                match run_idx {
+                    0 => {}
+                    1 => buf.fill(0xff),
+                    _ => rng.fill(buf.as_mut_slice()),
+                }
+                return format!("0x{}", hex::encode(buf));
+            }
+            "0x".to_string()
+        }
+        _ if ty.starts_with("uint") => {
+            if let Ok(bits) = ty["uint".len()..].parse::<usize>()
+                && (8..=256).contains(&bits)
+                && bits.is_multiple_of(8)
+            {
+                return generate_unsigned_le(bits / 8, run_idx, rng);
+            }
+            "0".to_string()
+        }
+        _ if ty.starts_with("int") => {
+            if let Ok(bits) = ty["int".len()..].parse::<usize>()
+                && (8..=256).contains(&bits)
+                && bits.is_multiple_of(8)
+            {
+                return generate_signed_le(bits / 8, run_idx, rng);
+            }
+            "0".to_string()
+        }
         _ => "0".to_string(),
+    }
+}
+
+fn generate_unsigned_le(nbytes: usize, run_idx: u32, rng: &mut StdRng) -> String {
+    let mut le = [0u8; 32];
+    match run_idx {
+        0 => {}
+        1 => {
+            le[0] = 1;
+        }
+        2 => {
+            // MAX for width `nbytes` (2^(8*nbytes) - 1)
+            for b in &mut le[..nbytes] {
+                *b = 0xff;
+            }
+        }
+        3 => {
+            // MAX - 1 for width `nbytes`
+            for b in &mut le[..nbytes] {
+                *b = 0xff;
+            }
+            le[0] = 0xfe;
+        }
+        4 if nbytes >= 16 => {
+            // u128::MAX + 1 (specifically exercises high 128 bits of uint256!)
+            if nbytes > 16 {
+                le[16] = 1;
+            } else {
+                for b in &mut le[..16] {
+                    *b = 0xff;
+                }
+            }
+        }
+        5 if nbytes > 8 => {
+            // u64::MAX
+            for b in &mut le[..8] {
+                *b = 0xff;
+            }
+        }
+        _ => {
+            rng.fill(&mut le[..nbytes]);
+        }
+    }
+    u256_le_to_decimal(&le)
+}
+
+fn generate_signed_le(nbytes: usize, run_idx: u32, rng: &mut StdRng) -> String {
+    let mut le = vec![0u8; nbytes];
+    match run_idx {
+        0 => {}
+        1 => {
+            le[0] = 1;
+        }
+        2 => {
+            // -1 (all 0xff)
+            le.fill(0xff);
+        }
+        3 => {
+            // MAX positive = 0x7f followed by 0xff...
+            le.fill(0xff);
+            le[nbytes - 1] = 0x7f;
+        }
+        4 => {
+            // MIN negative = 0x80 followed by 0x00...
+            le[nbytes - 1] = 0x80;
+        }
+        _ => {
+            rng.fill(le.as_mut_slice());
+        }
+    }
+    i256_le_to_decimal(&le)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fuzz_generator_covers_full_256bit_and_all_abi_types() {
+        let mut rng = StdRng::seed_from_u64(0xdead_beef);
+
+        // uint256 hits MAX (2^256 - 1), > u128::MAX, and encodes cleanly.
+        let mut saw_above_u128 = false;
+        for i in 0..16 {
+            let v = generate_fuzz_value("uint256", i, &mut rng);
+            let mut out = Vec::new();
+            encode_value("uint256", &v, false, &mut out).expect("uint256 encodes");
+            assert_eq!(out.len(), 32);
+            if out[16..].iter().any(|&b| b != 0) {
+                saw_above_u128 = true;
+            }
+        }
+        assert!(saw_above_u128, "uint256 fuzz generator must cover values > u128::MAX");
+
+        // All signed widths including int8, int16, int32, int128, int256.
+        for (ty, bytes) in [
+            ("int8", 1usize),
+            ("int16", 2),
+            ("int32", 4),
+            ("int64", 8),
+            ("int128", 16),
+            ("int256", 32),
+        ] {
+            let mut saw_neg = false;
+            for i in 0..10 {
+                let v = generate_fuzz_value(ty, i, &mut rng);
+                if v.starts_with('-') {
+                    saw_neg = true;
+                }
+                let mut out = Vec::new();
+                encode_value(ty, &v, false, &mut out)
+                    .unwrap_or_else(|e| panic!("{ty} value `{v}` failed to encode: {e}"));
+                assert_eq!(out.len(), bytes);
+            }
+            assert!(saw_neg, "{ty} fuzz generator must cover negative values");
+        }
+
+        // Fixed bytes1..bytes32, dynamic bytes, string, arrays, tuples.
+        for ty in ["bytes1", "bytes4", "bytes20", "bytes32", "bytes", "string", "uint64[]", "tag32[2]"] {
+            for i in 0..6 {
+                let v = generate_fuzz_value(ty, i, &mut rng);
+                let mut out = Vec::new();
+                encode_value(ty, &v, false, &mut out)
+                    .unwrap_or_else(|e| panic!("{ty} value `{v}` failed to encode: {e}"));
+            }
+        }
+    }
+
+    #[test]
+    fn regex_and_glob_filters_work_as_expected() {
+        let re = compile_regex_filter("--match-test", Some("^testIncrement$")).unwrap().unwrap();
+        assert!(re.is_match("testIncrement"));
+        assert!(!re.is_match("testIncrementTwice"));
+        assert!(compile_regex_filter("--match-test", Some("[invalid(")).is_err());
+
+        let glob = compile_path_filter(Some("test/*.t.for")).unwrap().unwrap();
+        assert!(glob.is_match("test/Counter.t.for"));
+        assert!(!glob.is_match("src/Counter.for"));
     }
 }

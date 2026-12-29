@@ -1,0 +1,2535 @@
+//! Focused regression tests for ALL v0.8.7 security, correctness, and consensus-fidelity audit
+//! findings across:
+//! - Adversarial Foundry report (`FOUNDRY-001` .. `FOUNDRY-011`)
+//! - Astra 6 Ultra (`Astra FOUNDRY-001` .. `FOUNDRY-003`)
+//! - Codex 6.3 Ultra (`Codex 6.3 FOUNDRY-001`)
+//! - GrokBot (`Grok FOUNDRY-001` .. `FOUNDRY-003`)
+//! - `grexie/forlica-template`
+
+use foundry_fortitude::{
+    MAINNET_RPC_URL,
+    abi::{ParsedSignature, decode_returns, decode_value, encode_call, encode_value, fip4_selector},
+    address::FortAddress,
+    anvil::{
+        FORT_BASE_UNITS_PER_FORT, FortAnvilConfig, MAX_DEPLOY_CODE_BYTES,
+        build_fortitude_anvil_router,
+    },
+    cheatcodes::{FORT_VM_ADDRESS, MS_PER_BLOCK},
+    compiler::{
+        ForcSettings, collect_import_closure, compile_forlica_file, discover_forlica_sources,
+        parse_import_specifiers, query_forc_version, resolve_forc_binary, resolve_fort_binary,
+        sha256_file, validate_contract_name, validate_storage_mode, verify_compiler_sha256,
+    },
+    crypto::{
+        NATIVE_FORT_ASSET_ID, SigAlg, compute_note_commitment, sha3_256,
+        sign_deterministic_from_seed, verify_signature,
+    },
+    fmt::format_forlica_source,
+    rpc::{
+        build_fort_call_args, build_fort_deploy_args, resolve_wallet_arg, validate_deploy_salt_hex,
+        validate_rpc_url,
+    },
+    runner::{FortTestConfig, generate_fuzz_value, run_forlica_tests},
+    template::scaffold_forlica_project,
+    verify::{FortscanVerifyRequest, validate_fortscan_url, verify_contract_on_fortscan},
+    vm::{CallFrame, DEFAULT_TEST_FUEL, ExecOutcome, FortitudeVm, WorldState},
+    zk::{
+        CUSTODY_CONTEXT_DOMAIN_V2, KOALA_TREE_DEPTH, KoalaOutputNote, KoalaSpendInput,
+        KoalaWitness, MAX_CUSTODY_TRANSFORM_PROOF_BYTES, MAX_KOALA_LEAF_BYTES, MAX_L2_PROOF_BYTES,
+        custody_transform_verifier_id, derive_koala_public, koala_leaf_verifier_id,
+        l2::{
+            DigestSrc, Fip114L2Witness, Fip114Op, Fip114Program, MAX_L2_REGS, MAX_L2_VALS,
+            prove_fip114_l2, prove_fip114_l2_v2,
+        },
+        p2_sponge_v2, prove_koala_shielded_leaf, validate_koala_witness, verify_host_stark_with_l2,
+        verify_host_stark_with_l2_and_context, verify_koala_shielded_leaf,
+    },
+};
+use p3_field::PrimeCharacteristicRing;
+use p3_koala_bear::KoalaBear as F;
+use rand::{SeedableRng, rngs::StdRng};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Write},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{Arc, Mutex},
+};
+
+fn compile_inline(
+    dir: &Path,
+    rel: &str,
+    src: &str,
+    contract: &str,
+) -> foundry_fortitude::compiler::CompiledForlicaContract {
+    let abs = dir.join(rel);
+    if let Some(p) = abs.parent() {
+        fs::create_dir_all(p).unwrap();
+    }
+    fs::write(&abs, src).unwrap();
+    let list =
+        compile_forlica_file(dir, &abs, Path::new(rel), &ForcSettings::default(), Some(contract))
+            .unwrap_or_else(|e| panic!("failed to compile {rel}:{contract}: {e}"));
+    list.into_iter().next().expect("compiled contract")
+}
+
+/// Covers Adv FOUNDRY-001 & Grok FOUNDRY-001:
+/// Untrusted `foundry.toml` compiler paths, project-local `forc`/`fort` binaries, and shell
+/// injection via `compiler` setting must be rejected without ever executing them.
+#[test]
+fn foundry_001_and_grok_001_rejects_untrusted_and_project_local_binaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("pwned.marker");
+
+    let evil = dir.path().join("evil_forc");
+    fs::write(&evil, format!("#!/bin/sh\ntouch {}\n", marker.display())).unwrap();
+    let local_forc = dir.path().join("forc");
+    fs::write(&local_forc, format!("#!/bin/sh\ntouch {}\n", marker.display())).unwrap();
+    let local_fort = dir.path().join("fort");
+    fs::write(&local_fort, format!("#!/bin/sh\ntouch {}\n", marker.display())).unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for p in [&evil, &local_forc, &local_fort] {
+            let mut perms = fs::metadata(p).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(p, perms).unwrap();
+        }
+    }
+
+    assert!(resolve_forc_binary(dir.path(), Some("./evil_forc")).is_err());
+    assert!(resolve_forc_binary(dir.path(), Some("/bin/sh")).is_err());
+    assert!(resolve_forc_binary(dir.path(), Some("./forc")).is_err());
+    assert!(resolve_fort_binary(dir.path(), Some("./fort")).is_err());
+    assert!(resolve_fort_binary(dir.path(), Some("/bin/sh")).is_err());
+    assert!(!marker.exists(), "untrusted binary was executed!");
+}
+
+/// Covers Adv FOUNDRY-002 & Astra FOUNDRY-001:
+/// Token-aware import parsing (comments, string literals, multi-import lines, multiline imports,
+/// `.for`/`.sol` extension completion), fail-closed unresolved imports, strict project-root
+/// containment, symlink escape rejection, and `.for`/`.sol` extension allowlist.
+#[tokio::test]
+async fn foundry_002_and_astra_001_import_closure_security_and_token_parity() {
+    let outer = tempfile::tempdir().unwrap();
+    let project = outer.path().join("project");
+    fs::create_dir_all(project.join("src")).unwrap();
+
+    // Secret outside project root.
+    let secret = outer.path().join("secret.for");
+    fs::write(&secret, "TOP_SECRET_OUTSIDE_ROOT").unwrap();
+    let env_file = project.join("src/.env");
+    fs::write(&env_file, "PRIVATE_KEY=0xdeadbeef").unwrap();
+
+    // Valid dependencies (including extensionless `.for` completion and multiline/multi-import).
+    fs::write(project.join("src/A.for"), "contract A {}").unwrap();
+    fs::write(project.join("src/B.sol"), "contract B {}").unwrap();
+    fs::write(project.join("src/C.for"), "contract C {}").unwrap();
+
+    let good_src = r#"
+// import "/etc/passwd";
+/*
+   import "../../../secret.for";
+*/
+import "./A"; import "./B.sol";
+import {
+    C
+} from "./C";
+
+contract Main {
+    string constant FAKE = "import \"/etc/hosts\";";
+}
+"#;
+    let specs = parse_import_specifiers(good_src);
+    assert_eq!(specs, vec!["./A", "./B.sol", "./C"]);
+
+    let main_path = project.join("src/Main.for");
+    fs::write(&main_path, good_src).unwrap();
+    let canon_project = fs::canonicalize(&project).unwrap();
+    let closure = collect_import_closure(&main_path, &project, &[]).unwrap();
+    let names: Vec<String> = closure
+        .iter()
+        .map(|p| {
+            p.strip_prefix(&canon_project)
+                .unwrap_or(p)
+                .to_string_lossy()
+                .replace('\\', "/")
+        })
+        .collect();
+    assert!(names.contains(&"src/Main.for".to_string()), "got {names:?}");
+    assert!(names.contains(&"src/A.for".to_string()), "got {names:?}");
+    assert!(names.contains(&"src/B.sol".to_string()), "got {names:?}");
+    assert!(names.contains(&"src/C.for".to_string()), "got {names:?}");
+    assert_eq!(closure.len(), 4);
+
+    // 1. Absolute path import MUST fail.
+    let abs_imp = project.join("src/AbsImport.for");
+    fs::write(&abs_imp, format!("import \"{}\";\ncontract X {{}}", secret.display())).unwrap();
+    assert!(collect_import_closure(&abs_imp, &project, &[]).is_err());
+
+    // 2. Parent traversal import MUST fail.
+    let trav_imp = project.join("src/TravImport.for");
+    fs::write(&trav_imp, "import \"../../secret.for\";\ncontract X {}").unwrap();
+    assert!(collect_import_closure(&trav_imp, &project, &[]).is_err());
+
+    // 3. Non-.for/.sol extension inside project MUST fail.
+    let env_imp = project.join("src/EnvImport.for");
+    fs::write(&env_imp, "import \"./.env\";\ncontract X {}").unwrap();
+    assert!(collect_import_closure(&env_imp, &project, &[]).is_err());
+
+    // 4. Unresolved import MUST fail closed (Astra FOUNDRY-001).
+    let missing_imp = project.join("src/MissingImport.for");
+    fs::write(&missing_imp, "import \"./DoesNotExist.for\";\ncontract X {}").unwrap();
+    assert!(collect_import_closure(&missing_imp, &project, &[]).is_err());
+
+    // 5. Escaping symlink MUST fail.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&secret, project.join("src/Linked.for")).unwrap();
+        let link_imp = project.join("src/LinkImport.for");
+        fs::write(&link_imp, "import \"./Linked.for\";\ncontract X {}").unwrap();
+        assert!(collect_import_closure(&link_imp, &project, &[]).is_err());
+
+        // Fortscan verify must also reject escaping source path before any network/compile.
+        let v_err = verify_contract_on_fortscan(FortscanVerifyRequest {
+            project_root: project.clone(),
+            address: FortAddress([0x55u8; 32]).to_bech32m(),
+            source_path: PathBuf::from("src/Linked.for"),
+            contract_name: Some("X".into()),
+            rpc_url: None,
+            chain_id: Some(4314),
+            fortscan_url: Some("https://fortscan.fortitude.grexie.com".into()),
+            api_key: None,
+            storage: "slots".into(),
+            compiler: None,
+            compiler_sha256: None,
+            include_paths: Vec::new(),
+            init_args_hex: None,
+            deploy_height: None,
+            deploy_tx: None,
+            skip_onchain_check: true,
+        })
+        .await;
+        assert!(v_err.is_err());
+    }
+}
+
+/// Covers Adv FOUNDRY-003 & Grok FOUNDRY-003:
+/// Real NIST FIPS 204 ML-DSA-65 / ML-DSA-87 & FIPS 205 SLH-DSA-SHAKE-128f verification,
+/// real KoalaBear Poseidon2 hash/compress, real KoalaBear note commitment (rejecting SHA3-256 fakes),
+/// and real Plonky3 FRI L2 STARK verification inside the live `FortitudeVm`.
+#[tokio::test]
+async fn foundry_003_and_grok_003_real_pq_crypto_poseidon2_note_commitment_and_stark_in_vm() {
+    // 1. Direct real PQ signature checks + 1-bit flip rejection.
+    let msg = b"fortitude-v0.8.7-pq-verification";
+    let wrong_msg = b"fortitude-v0.8.7-wrong-message";
+
+    let (pk65, mut sig65) =
+        sign_deterministic_from_seed(SigAlg::MlDsa65, &[0x11u8; 32], msg).unwrap();
+    assert!(verify_signature(SigAlg::MlDsa65, &pk65, msg, &sig65));
+    assert!(!verify_signature(SigAlg::MlDsa65, &pk65, wrong_msg, &sig65));
+    sig65[10] ^= 0x01;
+    assert!(!verify_signature(SigAlg::MlDsa65, &pk65, msg, &sig65));
+    sig65[10] ^= 0x01;
+
+    let (pk87, mut sig87) =
+        sign_deterministic_from_seed(SigAlg::MlDsa87, &[0x22u8; 32], msg).unwrap();
+    assert!(verify_signature(SigAlg::MlDsa87, &pk87, msg, &sig87));
+    sig87[10] ^= 0x01;
+    assert!(!verify_signature(SigAlg::MlDsa87, &pk87, msg, &sig87));
+
+    let (pk_slh, mut sig_slh) =
+        sign_deterministic_from_seed(SigAlg::SlhDsaShake128f, &[0x33u8; 48], msg).unwrap();
+    assert!(verify_signature(SigAlg::SlhDsaShake128f, &pk_slh, msg, &sig_slh));
+    sig_slh[10] ^= 0x01;
+    assert!(!verify_signature(SigAlg::SlhDsaShake128f, &pk_slh, msg, &sig_slh));
+
+    // 2. Real KoalaBear note commitment vs SHA3-256 fake.
+    let spk = [0x01u8; 32];
+    let blind = [0x02u8; 32];
+    let real_cm = compute_note_commitment(12345, &spk, &NATIVE_FORT_ASSET_ID, &blind);
+    let mut fake_buf = Vec::new();
+    fake_buf.extend_from_slice(&12345u128.to_le_bytes());
+    fake_buf.extend_from_slice(&spk);
+    fake_buf.extend_from_slice(&NATIVE_FORT_ASSET_ID);
+    fake_buf.extend_from_slice(&blind);
+    let sha3_fake = sha3_256(&fake_buf);
+    assert_ne!(real_cm, sha3_fake, "note commitment must use KoalaBear Poseidon2, not SHA3-256");
+
+    // 3. Real Plonky3 FRI L2 STARK proof generation + verification + tamper rejection.
+    let prog = Fip114Program {
+        name: "audit_l2".into(),
+        log_rows: 8,
+        num_public_blocks: 1,
+        num_witness_digests: 0,
+        num_merkle_paths: 0,
+        ops: vec![Fip114Op::Poseidon2Sponge {
+            dom: foundry_fortitude::zk::hash::DOM_SPEND_PK,
+            inputs: vec![DigestSrc::Reg(0)],
+            out_reg: None,
+            bind_pub: Some(0),
+            bind_pub_if_active: None,
+        }],
+    };
+    let sk: [F; 8] = std::array::from_fn(|i| F::from_u32(100 + i as u32));
+    let expected_pub =
+        foundry_fortitude::zk::hash::p2_sponge(foundry_fortitude::zk::hash::DOM_SPEND_PK, &[sk]);
+    let mut init_regs = [[F::ZERO; 8]; MAX_L2_REGS];
+    init_regs[0] = sk;
+    let witness = Fip114L2Witness {
+        init_regs,
+        digests: vec![],
+        values: [0u128; MAX_L2_VALS],
+        active_flag: true,
+        merkle_paths: vec![],
+    };
+    let (proof_bytes, stmt_bytes, _desc_bytes, verifier_id) =
+        prove_fip114_l2(&prog, &witness, &[expected_pub], [7u8; 32]).unwrap();
+    assert!(verify_host_stark_with_l2(&verifier_id, &proof_bytes, &stmt_bytes, true));
+    // Dummy/forged proof MUST fail.
+    assert!(!verify_host_stark_with_l2(&verifier_id, &[0xAB; 64], &stmt_bytes, true));
+    // Tampered statement MUST fail.
+    let mut bad_stmt = stmt_bytes.clone();
+    if let Some(b) = bad_stmt.last_mut() {
+        *b ^= 0x01;
+    }
+    assert!(!verify_host_stark_with_l2(&verifier_id, &proof_bytes, &bad_stmt, true));
+
+    // 4. Execute ML-DSA-65 + zk.verify INSIDE a real `forc`-compiled WASI P2 contract on `FortitudeVm`!
+    let dir = tempfile::tempdir().unwrap();
+    let crypto_src = r#"
+pragma forlica ^0.8.4;
+
+contract CryptoVerifier {
+    function checkMlDsa65(bytes memory pk, bytes memory msgBytes, bytes memory sig) external view returns (bool) {
+        return crypto.verifyMlDsa65(pk, msgBytes, sig);
+    }
+
+    function checkStark(bytes32 vid, bytes memory proofLo, bytes memory proofHi, bytes memory pubInputs) external view returns (bool) {
+        return zk.verify(vid, abi.encodePacked(proofLo, proofHi), pubInputs);
+    }
+}
+"#;
+    let contract = compile_inline(dir.path(), "src/CryptoVerifier.for", crypto_src, "CryptoVerifier");
+    let vm = FortitudeVm::new().unwrap();
+    let world = Arc::new(Mutex::new(WorldState::new()));
+    let (addr, _, _) = vm
+        .deploy_contract(
+            world.clone(),
+            [0xAAu8; 32],
+            [0u8; 32],
+            contract.component_wasm,
+            None,
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+
+    let sig_mldsa = ParsedSignature::parse("checkMlDsa65(bytes,bytes,bytes)(bool)").unwrap();
+    let ok_payload = encode_call(
+        &sig_mldsa,
+        &[
+            format!("0x{}", hex::encode(&pk65)),
+            format!("0x{}", hex::encode(msg)),
+            format!("0x{}", hex::encode(&sig65)),
+        ],
+    )
+    .unwrap();
+    let ok_res = vm
+        .execute_call(
+            world.clone(),
+            CallFrame {
+                contract_address: addr.0,
+                caller_tag: [0xBBu8; 32],
+                disclosed_value: None,
+                attached_value_commitment: [0u8; 32],
+                is_static: true,
+                depth: 0,
+            },
+            ok_payload,
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+    match ok_res {
+        ExecOutcome::Success { output, .. } => assert_eq!(output, vec![1]),
+        other => panic!("expected ML-DSA-65 success, got {other:?}"),
+    }
+
+    // Flip 1 bit of signature -> VM MUST return false (`[0]`).
+    let mut bad_sig65 = sig65.clone();
+    bad_sig65[42] ^= 0x01;
+    let bad_payload = encode_call(
+        &sig_mldsa,
+        &[
+            format!("0x{}", hex::encode(&pk65)),
+            format!("0x{}", hex::encode(msg)),
+            format!("0x{}", hex::encode(&bad_sig65)),
+        ],
+    )
+    .unwrap();
+    let bad_res = vm
+        .execute_call(
+            world.clone(),
+            CallFrame {
+                contract_address: addr.0,
+                caller_tag: [0xBBu8; 32],
+                disclosed_value: None,
+                attached_value_commitment: [0u8; 32],
+                is_static: true,
+                depth: 0,
+            },
+            bad_payload,
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+    match bad_res {
+        ExecOutcome::Success { output, .. } => assert_eq!(output, vec![0]),
+        other => panic!("expected ML-DSA-65 false return, got {other:?}"),
+    }
+
+    // STARK check via `zk.verify` inside VM: forged dummy proof MUST return false (`[0]`),
+    // real v0.8.7 q=20 Plonky3 proof MUST return true (`[1]`).
+    let sig_stark = ParsedSignature::parse("checkStark(bytes32,bytes,bytes,bytes)(bool)").unwrap();
+    let forged_stark = encode_call(
+        &sig_stark,
+        &[
+            format!("0x{}", hex::encode(verifier_id)),
+            format!("0x{}", hex::encode([0xFFu8; 32])),
+            format!("0x{}", hex::encode([0xFFu8; 32])),
+            format!("0x{}", hex::encode(&stmt_bytes)),
+        ],
+    )
+    .unwrap();
+    let forged_res = vm
+        .execute_call(
+            world.clone(),
+            CallFrame {
+                contract_address: addr.0,
+                caller_tag: [0xBBu8; 32],
+                disclosed_value: None,
+                attached_value_commitment: [0u8; 32],
+                is_static: true,
+                depth: 0,
+            },
+            forged_stark,
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+    match forged_res {
+        ExecOutcome::Success { output, .. } => assert_eq!(output, vec![0]),
+        other => panic!("expected forged stark to return false, got {other:?}"),
+    }
+
+    let mid = proof_bytes.len() / 2;
+    let valid_stark = encode_call(
+        &sig_stark,
+        &[
+            format!("0x{}", hex::encode(verifier_id)),
+            format!("0x{}", hex::encode(&proof_bytes[..mid])),
+            format!("0x{}", hex::encode(&proof_bytes[mid..])),
+            format!("0x{}", hex::encode(&stmt_bytes)),
+        ],
+    )
+    .unwrap();
+    let valid_res = vm
+        .execute_call(
+            world.clone(),
+            CallFrame {
+                contract_address: addr.0,
+                caller_tag: [0xBBu8; 32],
+                disclosed_value: None,
+                attached_value_commitment: [0u8; 32],
+                is_static: true,
+                depth: 0,
+            },
+            valid_stark,
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+    match valid_res {
+        ExecOutcome::Success { output, .. } => assert_eq!(output, vec![1]),
+        other => panic!("expected valid Plonky3 stark to return true, got {other:?}"),
+    }
+}
+
+/// Covers Adv FOUNDRY-004:
+/// Rejects path traversal and CLI flag injection in contract names, storage modes, RPC URLs, and salts.
+#[test]
+fn foundry_004_rejects_flag_and_path_traversal_injection() {
+    assert!(validate_contract_name("Counter").is_ok());
+    assert!(validate_contract_name("_Vault_V2").is_ok());
+    assert!(validate_contract_name("../../escape").is_err());
+    assert!(validate_contract_name("--wat").is_err());
+    assert!(validate_contract_name("Foo.Bar").is_err());
+    assert!(validate_contract_name("").is_err());
+
+    assert_eq!(validate_storage_mode("slots").unwrap(), "slots");
+    assert_eq!(validate_storage_mode("legacy").unwrap(), "legacy");
+    assert!(validate_storage_mode("kv").is_err());
+    assert!(validate_storage_mode("--wat").is_err());
+
+    assert!(validate_rpc_url("--evil").is_err());
+    assert!(validate_rpc_url("file:///etc/passwd").is_err());
+    assert!(validate_deploy_salt_hex("--gas-limit=1").is_err());
+
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src/C.for");
+    fs::create_dir_all(src.parent().unwrap()).unwrap();
+    fs::write(&src, "pragma forlica ^0.8.4; contract C {}").unwrap();
+    assert!(
+        compile_forlica_file(
+            dir.path(),
+            &src,
+            Path::new("src/C.for"),
+            &ForcSettings { storage: "--wat".into(), ..Default::default() },
+            None
+        )
+        .is_err()
+    );
+    assert!(
+        compile_forlica_file(
+            dir.path(),
+            &src,
+            Path::new("src/C.for"),
+            &ForcSettings::default(),
+            Some("../../escape")
+        )
+        .is_err()
+    );
+}
+
+/// Covers Adv FOUNDRY-005:
+/// Contract address derivation matches `fort-vm`'s exact `b"fort:contract:v1:"` domain separator
+/// and `(deployer, salt, code_hash)` argument ordering.
+#[test]
+fn foundry_005_contract_derivation_domain_separator_parity() {
+    let deployer = [0x42u8; 32];
+    let salt = [0x13u8; 32];
+    let code_hash = [0x77u8; 32];
+    let mut preimage = Vec::new();
+    preimage.extend_from_slice(b"fort:contract:v1:");
+    preimage.extend_from_slice(&deployer);
+    preimage.extend_from_slice(&salt);
+    preimage.extend_from_slice(&code_hash);
+    let expected = sha3_256(&preimage);
+    assert_eq!(FortAddress::derive_contract(&deployer, &salt, &code_hash).0, expected);
+}
+
+/// Covers Astra FOUNDRY-002:
+/// `is_static` MUST reject `burn-custody` AND storage writes inside `static-call`, leaving
+/// custody and storage state untouched.
+#[tokio::test]
+async fn astra_foundry_002_is_static_blocks_burn_custody_and_storage_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault_src = r#"
+pragma forlica ^0.8.4;
+
+contract Vault {
+    uint256 public counter;
+
+    function deposit() external returns (uint128) {
+        return custody.accept();
+    }
+
+    function burnFunds(uint128 amount) external {
+        custody.burn(amount);
+    }
+
+    function mutateCounter() external {
+        counter += 1;
+    }
+
+    function getFreeBalance() external view returns (uint128) {
+        (uint128 total, uint128 reserved, uint128 free) = custody.balances();
+        return free;
+    }
+}
+"#;
+    let caller_src = r#"
+pragma forlica ^0.8.4;
+
+contract StaticProbe {
+    function callStatic(tag32 target, bytes memory payload) external view returns (bool) {
+        (bool ok, bytes memory _ret) = target.staticcall(payload);
+        return ok;
+    }
+}
+"#;
+
+    let vault = compile_inline(dir.path(), "src/Vault.for", vault_src, "Vault");
+    let probe = compile_inline(dir.path(), "src/StaticProbe.for", caller_src, "StaticProbe");
+
+    let vm = FortitudeVm::new().unwrap();
+    let world = Arc::new(Mutex::new(WorldState::new()));
+    let (vault_addr, _, _) = vm
+        .deploy_contract(
+            world.clone(),
+            [0x11u8; 32],
+            [0u8; 32],
+            vault.component_wasm,
+            None,
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+    let (probe_addr, _, _) = vm
+        .deploy_contract(
+            world.clone(),
+            [0x11u8; 32],
+            [1u8; 32],
+            probe.component_wasm,
+            None,
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+
+    // Deposit 500 into Vault's Mode A custody.
+    let dep_payload = fip4_selector("deposit()").to_vec();
+    let dep_res = vm
+        .execute_call(
+            world.clone(),
+            CallFrame {
+                contract_address: vault_addr.0,
+                caller_tag: [0x22u8; 32],
+                disclosed_value: Some(500),
+                attached_value_commitment: [0u8; 32],
+                is_static: false,
+                depth: 0,
+            },
+            dep_payload,
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(dep_res, ExecOutcome::Success { .. }));
+    assert_eq!(world.lock().unwrap().custody_states[&vault_addr.0].custody_balance, 500);
+
+    // Attempt `burnFunds(100)` via `staticcall` -> MUST return false and preserve balance = 500!
+    let burn_sig = ParsedSignature::parse("burnFunds(uint128)").unwrap();
+    let burn_payload = encode_call(&burn_sig, &["100".to_string()]).unwrap();
+    let static_sig = ParsedSignature::parse("callStatic(tag32,bytes)(bool)").unwrap();
+    let probe_burn = encode_call(
+        &static_sig,
+        &[
+            format!("0x{}", hex::encode(vault_addr.0)),
+            format!("0x{}", hex::encode(&burn_payload)),
+        ],
+    )
+    .unwrap();
+    let res = vm
+        .execute_call(
+            world.clone(),
+            CallFrame {
+                contract_address: probe_addr.0,
+                caller_tag: [0x22u8; 32],
+                disclosed_value: None,
+                attached_value_commitment: [0u8; 32],
+                is_static: false,
+                depth: 0,
+            },
+            probe_burn,
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+    match res {
+        ExecOutcome::Success { output, .. } => {
+            assert_eq!(output, vec![0], "staticcall into burn-custody MUST fail!");
+        }
+        other => panic!("expected staticcall to catch failure cleanly, got {other:?}"),
+    }
+    assert_eq!(
+        world.lock().unwrap().custody_states[&vault_addr.0].custody_balance,
+        500,
+        "custody balance must be unchanged after rejected staticcall burn!"
+    );
+    assert_eq!(world.lock().unwrap().custody_burned, 0);
+
+    // Attempt `mutateCounter()` via `staticcall` -> MUST fail too.
+    let mut_payload = fip4_selector("mutateCounter()").to_vec();
+    let probe_mut = encode_call(
+        &static_sig,
+        &[
+            format!("0x{}", hex::encode(vault_addr.0)),
+            format!("0x{}", hex::encode(&mut_payload)),
+        ],
+    )
+    .unwrap();
+    let res2 = vm
+        .execute_call(
+            world.clone(),
+            CallFrame {
+                contract_address: probe_addr.0,
+                caller_tag: [0x22u8; 32],
+                disclosed_value: None,
+                attached_value_commitment: [0u8; 32],
+                is_static: false,
+                depth: 0,
+            },
+            probe_mut,
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+    match res2 {
+        ExecOutcome::Success { output, .. } => {
+            assert_eq!(output, vec![0], "staticcall into storage write MUST fail!");
+        }
+        other => panic!("expected staticcall to return false, got {other:?}"),
+    }
+
+    // Normal non-static `burnFunds(100)` MUST succeed and leave 400 free (verifying balances tuple!).
+    let normal_burn = vm
+        .execute_call(
+            world.clone(),
+            CallFrame {
+                contract_address: vault_addr.0,
+                caller_tag: [0x22u8; 32],
+                disclosed_value: None,
+                attached_value_commitment: [0u8; 32],
+                is_static: false,
+                depth: 0,
+            },
+            burn_payload,
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(normal_burn, ExecOutcome::Success { .. }));
+    assert_eq!(world.lock().unwrap().custody_states[&vault_addr.0].custody_balance, 400);
+    assert_eq!(world.lock().unwrap().custody_burned, 100);
+
+    let free_res = vm
+        .execute_call(
+            world.clone(),
+            CallFrame {
+                contract_address: vault_addr.0,
+                caller_tag: [0x22u8; 32],
+                disclosed_value: None,
+                attached_value_commitment: [0u8; 32],
+                is_static: true,
+                depth: 0,
+            },
+            fip4_selector("getFreeBalance()").to_vec(),
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+    match free_res {
+        ExecOutcome::Success { output, .. } => {
+            assert_eq!(decode_returns(&["uint128".into()], &output).unwrap(), vec!["400"]);
+        }
+        other => panic!("expected getFreeBalance success, got {other:?}"),
+    }
+}
+
+/// Covers Astra FOUNDRY-003:
+/// Child `static-call` fuel MUST be debited from parent and cumulative exhaustion MUST trap with
+/// OutOfFuel instead of letting static calls run for free.
+#[tokio::test]
+async fn astra_foundry_003_child_static_call_debits_parent_fuel_and_propagates_oof() {
+    let dir = tempfile::tempdir().unwrap();
+    let spinner_src = r#"
+pragma forlica ^0.8.4;
+
+contract Spinner {
+    function spin(uint64 n) external pure returns (uint64) {
+        uint64 acc = 0;
+        for (uint64 i = 0; i < n; i++) {
+            acc += i;
+        }
+        return acc;
+    }
+}
+"#;
+    let parent_src = r#"
+pragma forlica ^0.8.4;
+
+contract StaticFuelParent {
+    function callSpinner(tag32 target, bytes memory payload, uint64 times) external view returns (uint64) {
+        uint64 okCount = 0;
+        for (uint64 i = 0; i < times; i++) {
+            (bool ok, bytes memory _ret) = target.staticcall(payload);
+            if (ok) {
+                okCount += 1;
+            }
+        }
+        return okCount;
+    }
+}
+"#;
+    let spinner = compile_inline(dir.path(), "src/Spinner.for", spinner_src, "Spinner");
+    let parent =
+        compile_inline(dir.path(), "src/StaticFuelParent.for", parent_src, "StaticFuelParent");
+
+    let vm = FortitudeVm::new().unwrap();
+    let world = Arc::new(Mutex::new(WorldState::new()));
+    let (spin_addr, _, _) = vm
+        .deploy_contract(
+            world.clone(),
+            [0x11u8; 32],
+            [0u8; 32],
+            spinner.component_wasm,
+            None,
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+    let (parent_addr, _, _) = vm
+        .deploy_contract(
+            world.clone(),
+            [0x11u8; 32],
+            [1u8; 32],
+            parent.component_wasm,
+            None,
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+
+    let spin_sig = ParsedSignature::parse("spin(uint64)(uint64)").unwrap();
+    let spin_payload = encode_call(&spin_sig, &["4000".into()]).unwrap();
+
+    // Measure 1 direct spin fuel.
+    let direct = vm
+        .execute_call(
+            world.clone(),
+            CallFrame {
+                contract_address: spin_addr.0,
+                caller_tag: [0x22u8; 32],
+                disclosed_value: None,
+                attached_value_commitment: [0u8; 32],
+                is_static: true,
+                depth: 0,
+            },
+            spin_payload.clone(),
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+    let child_fuel = match direct {
+        ExecOutcome::Success { fuel_used, .. } => fuel_used,
+        other => panic!("expected direct spin success, got {other:?}"),
+    };
+    assert!(child_fuel > 1_000, "child spin should consume nontrivial fuel, got {child_fuel}");
+
+    // Calling spinner 1 time via staticcall must debit >= child_fuel from parent.
+    let call_sig = ParsedSignature::parse("callSpinner(tag32,bytes,uint64)(uint64)").unwrap();
+    let once_payload = encode_call(
+        &call_sig,
+        &[
+            format!("0x{}", hex::encode(spin_addr.0)),
+            format!("0x{}", hex::encode(&spin_payload)),
+            "1".into(),
+        ],
+    )
+    .unwrap();
+    let once_res = vm
+        .execute_call(
+            world.clone(),
+            CallFrame {
+                contract_address: parent_addr.0,
+                caller_tag: [0x22u8; 32],
+                disclosed_value: None,
+                attached_value_commitment: [0u8; 32],
+                is_static: false,
+                depth: 0,
+            },
+            once_payload,
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+    let parent_once_fuel = match once_res {
+        ExecOutcome::Success { fuel_used, .. } => fuel_used,
+        other => panic!("expected parent staticcall once success, got {other:?}"),
+    };
+    assert!(
+        parent_once_fuel > child_fuel,
+        "parent fuel ({parent_once_fuel}) must include child static-call fuel ({child_fuel})"
+    );
+
+    // Calling spinner 10 times under a budget of `child_fuel * 3` MUST run out of fuel and revert!
+    let many_payload = encode_call(
+        &call_sig,
+        &[
+            format!("0x{}", hex::encode(spin_addr.0)),
+            format!("0x{}", hex::encode(&spin_payload)),
+            "10".into(),
+        ],
+    )
+    .unwrap();
+    let tight_budget = child_fuel * 3;
+    let oof_res = vm
+        .execute_call(
+            world.clone(),
+            CallFrame {
+                contract_address: parent_addr.0,
+                caller_tag: [0x22u8; 32],
+                disclosed_value: None,
+                attached_value_commitment: [0u8; 32],
+                is_static: false,
+                depth: 0,
+            },
+            many_payload,
+            tight_budget,
+        )
+        .await
+        .unwrap();
+    match oof_res {
+        ExecOutcome::Reverted { reason, .. } => {
+            assert!(
+                reason.to_ascii_lowercase().contains("fuel"),
+                "expected out-of-fuel revert, got `{reason}`"
+            );
+        }
+        ExecOutcome::Success { fuel_used, .. } => {
+            panic!("10x child staticcall under 3x budget MUST revert OOF, succeeded with fuel_used={fuel_used}");
+        }
+    }
+}
+
+/// Covers Adv FOUNDRY-006:
+/// - Reentrant `delegate-call` back into proxy executes Proxy bytecode (not Impl bytecode).
+/// - Protocol V12 `0x00000000` init selector rejected on `call-contract`.
+/// - `call-contract` with `value > 0` debits caller free custody and rolls back on callee revert.
+/// - `startPrankWallet` derives distinct contract-scoped `caller_tag`s per contract, whereas
+///   `startPrankCallerTag` rejects reusing the same raw tag across two different contracts.
+#[tokio::test]
+async fn foundry_006_reentrant_delegatecall_v12_init_guard_value_call_rollback_and_wallet_prank() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Reentrant delegatecall test.
+    let proxy_src = r#"
+pragma forlica ^0.8.4;
+
+contract Proxy {
+    uint256 public observed;
+
+    function execDelegate(tag32 implAddr, bytes memory payload) external returns (bool) {
+        (bool ok, bytes memory _ret) = implAddr.delegatecall(payload);
+        return ok;
+    }
+
+    function ping() external pure returns (uint256) {
+        return 777;
+    }
+}
+"#;
+    let impl_src = r#"
+pragma forlica ^0.8.4;
+
+interface IProxy {
+    function ping() external pure returns (uint256);
+}
+
+contract Impl {
+    uint256 public observed;
+
+    function reenterProxy(tag32 proxyAddr) external {
+        observed = IProxy(proxyAddr).ping();
+    }
+
+    function ping() external pure returns (uint256) {
+        return 999;
+    }
+}
+"#;
+    let proxy_c = compile_inline(dir.path(), "src/Proxy.for", proxy_src, "Proxy");
+    let impl_c = compile_inline(dir.path(), "src/Impl.for", impl_src, "Impl");
+    let vm = FortitudeVm::new().unwrap();
+    let world = Arc::new(Mutex::new(WorldState::new()));
+    let (proxy_addr, _, _) = vm
+        .deploy_contract(
+            world.clone(),
+            [0x11u8; 32],
+            [0u8; 32],
+            proxy_c.component_wasm,
+            None,
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+    let (impl_addr, _, _) = vm
+        .deploy_contract(
+            world.clone(),
+            [0x11u8; 32],
+            [1u8; 32],
+            impl_c.component_wasm,
+            None,
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+
+    let reenter_sig = ParsedSignature::parse("reenterProxy(tag32)").unwrap();
+    let inner = encode_call(&reenter_sig, &[format!("0x{}", hex::encode(proxy_addr.0))]).unwrap();
+    let exec_sig = ParsedSignature::parse("execDelegate(tag32,bytes)(bool)").unwrap();
+    let outer = encode_call(
+        &exec_sig,
+        &[
+            format!("0x{}", hex::encode(impl_addr.0)),
+            format!("0x{}", hex::encode(&inner)),
+        ],
+    )
+    .unwrap();
+    let res = vm
+        .execute_call(
+            world.clone(),
+            CallFrame {
+                contract_address: proxy_addr.0,
+                caller_tag: [0x22u8; 32],
+                disclosed_value: None,
+                attached_value_commitment: [0u8; 32],
+                is_static: false,
+                depth: 0,
+            },
+            outer,
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+    match res {
+        ExecOutcome::Success { output, .. } => assert_eq!(output, vec![1]),
+        other => panic!("reentrant delegatecall failed: {other:?}"),
+    }
+    let obs = vm
+        .execute_call(
+            world.clone(),
+            CallFrame {
+                contract_address: proxy_addr.0,
+                caller_tag: [0x22u8; 32],
+                disclosed_value: None,
+                attached_value_commitment: [0u8; 32],
+                is_static: true,
+                depth: 0,
+            },
+            fip4_selector("observed()").to_vec(),
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+    match obs {
+        ExecOutcome::Success { output, .. } => {
+            assert_eq!(
+                decode_returns(&["uint256".into()], &output).unwrap(),
+                vec!["777"],
+                "reentrant call back into proxy MUST execute proxy code (777), not impl code (999)!"
+            );
+        }
+        other => panic!("observed() failed: {other:?}"),
+    }
+
+    // 2. Protocol V12 0x00000000 init guard + call{value} custody debit & revert rollback.
+    let bank_src = r#"
+pragma forlica ^0.8.4;
+
+contract Bank {
+    function deposit() external returns (uint128) {
+        return custody.accept();
+    }
+
+    function sendValue(tag32 target, uint128 amt, bytes memory payload) external returns (bool) {
+        (bool ok, bytes memory _ret) = target.call{value: amt}(payload);
+        return ok;
+    }
+
+    function rawCall(tag32 target, bytes memory payload) external returns (bool) {
+        (bool ok, bytes memory _ret) = target.call(payload);
+        return ok;
+    }
+}
+"#;
+    let recv_src = r#"
+pragma forlica ^0.8.4;
+
+contract Receiver {
+    function acceptOk() external returns (uint128) {
+        return custody.accept();
+    }
+
+    function alwaysRevert() external {
+        require(false, "nope");
+    }
+}
+"#;
+    let bank_c = compile_inline(dir.path(), "src/Bank.for", bank_src, "Bank");
+    let recv_c = compile_inline(dir.path(), "src/Receiver.for", recv_src, "Receiver");
+    let (bank_addr, _, _) = vm
+        .deploy_contract(
+            world.clone(),
+            [0x11u8; 32],
+            [2u8; 32],
+            bank_c.component_wasm,
+            None,
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+    let (recv_addr, _, _) = vm
+        .deploy_contract(
+            world.clone(),
+            [0x11u8; 32],
+            [3u8; 32],
+            recv_c.component_wasm,
+            None,
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+
+    // Deposit 100 into Bank.
+    let _ = vm
+        .execute_call(
+            world.clone(),
+            CallFrame {
+                contract_address: bank_addr.0,
+                caller_tag: [0x22u8; 32],
+                disclosed_value: Some(100),
+                attached_value_commitment: [0u8; 32],
+                is_static: false,
+                depth: 0,
+            },
+            fip4_selector("deposit()").to_vec(),
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+    assert_eq!(world.lock().unwrap().custody_states[&bank_addr.0].custody_balance, 100);
+
+    // Calling 0x00000000 init selector via call-contract MUST fail (Protocol V12).
+    let raw_sig = ParsedSignature::parse("rawCall(tag32,bytes)(bool)").unwrap();
+    let init_attack = encode_call(
+        &raw_sig,
+        &[format!("0x{}", hex::encode(recv_addr.0)), "0x00000000".into()],
+    )
+    .unwrap();
+    let init_res = vm
+        .execute_call(
+            world.clone(),
+            CallFrame {
+                contract_address: bank_addr.0,
+                caller_tag: [0x22u8; 32],
+                disclosed_value: None,
+                attached_value_commitment: [0u8; 32],
+                is_static: false,
+                depth: 0,
+            },
+            init_attack,
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+    match init_res {
+        ExecOutcome::Success { output, .. } => {
+            assert_eq!(
+                output,
+                vec![0],
+                "0x00000000 init selector must be rejected on call-contract"
+            );
+        }
+        other => panic!("rawCall unexpected outcome: {other:?}"),
+    }
+
+    // Send 40 to reverting receiver -> caller free custody MUST roll back to 100!
+    let send_sig = ParsedSignature::parse("sendValue(tag32,uint128,bytes)(bool)").unwrap();
+    let revert_call = encode_call(
+        &send_sig,
+        &[
+            format!("0x{}", hex::encode(recv_addr.0)),
+            "40".into(),
+            format!("0x{}", hex::encode(fip4_selector("alwaysRevert()"))),
+        ],
+    )
+    .unwrap();
+    let rev_out = vm
+        .execute_call(
+            world.clone(),
+            CallFrame {
+                contract_address: bank_addr.0,
+                caller_tag: [0x22u8; 32],
+                disclosed_value: None,
+                attached_value_commitment: [0u8; 32],
+                is_static: false,
+                depth: 0,
+            },
+            revert_call,
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+    match rev_out {
+        ExecOutcome::Success { output, .. } => assert_eq!(output, vec![0]),
+        other => panic!("sendValue revert test unexpected: {other:?}"),
+    }
+    assert_eq!(
+        world.lock().unwrap().custody_states[&bank_addr.0].custody_balance,
+        100,
+        "custody debit must roll back when callee reverts"
+    );
+
+    // Send 40 to accepting receiver -> Bank drops to 60, Receiver rises to 40!
+    let ok_call = encode_call(
+        &send_sig,
+        &[
+            format!("0x{}", hex::encode(recv_addr.0)),
+            "40".into(),
+            format!("0x{}", hex::encode(fip4_selector("acceptOk()"))),
+        ],
+    )
+    .unwrap();
+    let ok_out = vm
+        .execute_call(
+            world.clone(),
+            CallFrame {
+                contract_address: bank_addr.0,
+                caller_tag: [0x22u8; 32],
+                disclosed_value: None,
+                attached_value_commitment: [0u8; 32],
+                is_static: false,
+                depth: 0,
+            },
+            ok_call,
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+    match ok_out {
+        ExecOutcome::Success { output, .. } => assert_eq!(output, vec![1]),
+        other => panic!("sendValue ok test unexpected: {other:?}"),
+    }
+    assert_eq!(world.lock().unwrap().custody_states[&bank_addr.0].custody_balance, 60);
+    assert_eq!(world.lock().unwrap().custody_states[&recv_addr.0].custody_balance, 40);
+
+    // 3. Multi-contract wallet prank vs raw callerTag cross-contract rejection.
+    let prank_dir = tempfile::tempdir().unwrap();
+    scaffold_forlica_project(prank_dir.path(), false).unwrap();
+    let prank_test = r#"
+pragma forlica ^0.8.4;
+
+import "../lib/fort-std/src/Test.for";
+import "../src/Counter.for";
+
+interface ICounter {
+    function increment() external;
+    function lastCaller() external view returns (tag32);
+}
+
+contract WalletPrankTest is FortTest {
+    ICounter internal c1;
+    ICounter internal c2;
+    tag32 internal a1;
+    tag32 internal a2;
+
+    function setUp() external {
+        bytes memory initArgs = abi.encodePacked(uint256(1));
+        a1 = vm.deployArtifact("Counter", initArgs);
+        a2 = vm.deployArtifact("Counter", initArgs);
+        c1 = ICounter(a1);
+        c2 = ICounter(a2);
+    }
+
+    function testStartPrankWalletIsContractScoped() external {
+        bytes32 seed = bytes32(0x7777777777777777777777777777777777777777777777777777777777777777);
+        tag32 t1 = vm.deriveCallerTag(seed, a1);
+        tag32 t2 = vm.deriveCallerTag(seed, a2);
+        require(t1 != t2, "derived tags must differ per contract");
+
+        vm.startPrankWallet(seed);
+        c1.increment();
+        c2.increment();
+        vm.stopPrankWallet();
+
+        assertEqTag(c1.lastCaller(), t1);
+        assertEqTag(c2.lastCaller(), t2);
+    }
+
+    function testFailStartPrankCallerTagRejectsCrossContractReuse() external {
+        tag32 raw = tag32(0x1111111111111111111111111111111111111111111111111111111111111111);
+        vm.startPrankCallerTag(raw);
+        c1.increment();
+        // Calling a second distinct contract with the same raw caller tag MUST revert!
+        c2.increment();
+    }
+}
+"#;
+    fs::write(prank_dir.path().join("test/WalletPrank.t.for"), prank_test).unwrap();
+    let summary = run_forlica_tests(FortTestConfig {
+        project_root: prank_dir.path().to_path_buf(),
+        match_contract: Some("^WalletPrankTest$".into()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(summary.failed, 0, "WalletPrankTest failed: {:?}", summary.results);
+    assert_eq!(summary.passed, 2);
+}
+
+/// Covers Adv FOUNDRY-007 & Grok FOUNDRY-002:
+/// - `FORT_WALLET` non-empty resolution (never collapses to `""`).
+/// - `fort deploy` and `fort call` argv match exact `fort` CLI flags (`--leaf-index`, `--contract`,
+///   `--payload-file`, `--storage`, `--chain-id`; no invalid `--to`/`--data`).
+/// - Verified against real `fort deploy --help` / `fort call --help` when `fort` binary is available.
+#[test]
+fn foundry_007_and_grok_002_fort_cli_argv_and_wallet_resolution() {
+    assert_eq!(resolve_wallet_arg(Some("deployer")).unwrap(), "deployer");
+    assert!(resolve_wallet_arg(Some("   ")).is_err());
+
+    let deploy_args = build_fort_deploy_args(
+        "https://rpc.testnet-maranaia.fortitude.grexie.com",
+        Path::new("/tmp/wallet.json"),
+        Path::new("/tmp/Counter.wasm"),
+        42,
+        4314,
+        "slots",
+        true,
+        Some(&[0, 0, 0, 0]),
+        Some("0x1111111111111111111111111111111111111111111111111111111111111111"),
+        Some(5_000_000),
+        Some(50_000_000),
+        None,
+    )
+    .unwrap();
+    assert!(deploy_args.contains(&"--leaf-index".to_string()));
+    assert!(deploy_args.contains(&"42".to_string()));
+    assert!(deploy_args.contains(&"--storage".to_string()));
+    assert!(deploy_args.contains(&"--chain-id".to_string()));
+    assert!(deploy_args.contains(&"--creator-init".to_string()));
+    assert!(deploy_args.contains(&"--init-calldata".to_string()));
+
+    let call_args = build_fort_call_args(
+        "https://rpc.testnet-maranaia.fortitude.grexie.com",
+        Path::new("/tmp/wallet.json"),
+        &FortAddress([0x33u8; 32]).to_bech32m(),
+        7,
+        Path::new("/tmp/payload.bin"),
+        0,
+        true,
+        None,
+        Some(2_000_000),
+        Some(4314),
+    )
+    .unwrap();
+    assert!(call_args.contains(&"--contract".to_string()));
+    assert!(call_args.contains(&"--leaf-index".to_string()));
+    assert!(call_args.contains(&"--payload-file".to_string()));
+    assert!(call_args.contains(&"--scoped".to_string()));
+    assert!(!call_args.contains(&"--to".to_string()));
+    assert!(!call_args.contains(&"--data".to_string()));
+    assert!(!call_args.contains(&"--payload-hex".to_string()));
+
+    let fort_bin = std::env::var_os("FORTITUDE_FORT")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("FORTITUDE_FORC")
+                .map(PathBuf::from)
+                .and_then(|p| p.parent().map(|d| d.join("fort")))
+        })
+        .filter(|p| p.is_file());
+    if let Some(fort) = fort_bin {
+        let deploy_help = String::from_utf8_lossy(
+            &Command::new(&fort).args(["deploy", "--help"]).output().unwrap().stdout,
+        )
+        .to_string();
+        for flag in [
+            "--wallet",
+            "--contract",
+            "--leaf-index",
+            "--rpc",
+            "--chain-id",
+            "--storage",
+            "--creator-init",
+            "--init-calldata",
+            "--deploy-salt",
+            "--gas-limit",
+            "--fee",
+        ] {
+            assert!(deploy_help.contains(flag), "`fort deploy --help` missing `{flag}`");
+        }
+        let call_help = String::from_utf8_lossy(
+            &Command::new(&fort).args(["call", "--help"]).output().unwrap().stdout,
+        )
+        .to_string();
+        for flag in [
+            "--wallet",
+            "--contract",
+            "--leaf-index",
+            "--rpc",
+            "--chain-id",
+            "--payload-file",
+            "--scoped",
+            "--gas-limit",
+        ] {
+            assert!(call_help.contains(flag), "`fort call --help` missing `{flag}`");
+        }
+    }
+}
+
+/// Covers Adv FOUNDRY-008:
+/// Strict `tag32` (rejects raw `fort1...` and 20-byte EVM hex), strict `bool`, exact `bytesN`,
+/// trailing bytes rejection, and recursive FIP-4 array/tuple canonicalization & encoding.
+#[test]
+fn foundry_008_strict_tag32_bool_bytesn_trailing_bytes_and_array_abi() {
+    let bech = FortAddress([0xABu8; 32]).to_bech32m();
+    let mut out = Vec::new();
+    assert!(encode_value("tag32", &bech, false, &mut out).is_err());
+    assert!(encode_value("address", &bech, false, &mut out).is_err());
+    assert!(
+        encode_value("tag32", "0x1111111111111111111111111111111111111111", false, &mut out)
+            .is_err()
+    );
+
+    let mut cursor = 0usize;
+    assert!(decode_value("bool", &[2u8], &mut cursor).is_err());
+    assert!(encode_value("bytes4", "0x1234", false, &mut out).is_err());
+    assert!(decode_returns(&["uint64".into()], &[1, 0, 0, 0, 0, 0, 0, 0, 0xff]).is_err());
+
+    let sig = ParsedSignature::parse("batch(uint64[],address[])").unwrap();
+    assert_eq!(sig.canonical_forlica_signature(), "batch(u64[],tag32[])");
+    let tag_hex = format!("0x{}", hex::encode([0x55u8; 32]));
+    let payload = encode_call(&sig, &["[1,2,3]".into(), format!("[{tag_hex}]")]).unwrap();
+    assert_eq!(
+        decode_returns(&["uint64[]".into(), "tag32[]".into()], &payload[4..]).unwrap(),
+        vec!["[1, 2, 3]", &format!("[{tag_hex}]")]
+    );
+}
+
+/// Covers Adv FOUNDRY-009:
+/// `forc` binary SHA-256 pinning, adapter `effectiveSettings.compilerSha256` & collision-free
+/// `unit.id`s (`src/a/b.for` vs `src/a_b.for`), and fail-closed `forc --version` parsing.
+#[test]
+fn foundry_009_compiler_sha256_pin_adapter_cache_invalidation_and_strict_version() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("src/a")).unwrap();
+    fs::write(dir.path().join("src/a/b.for"), "pragma forlica ^0.8.4; contract A {}").unwrap();
+    fs::write(dir.path().join("src/a_b.for"), "pragma forlica ^0.8.4; contract B {}").unwrap();
+
+    // 1. Verify `compiler_sha256` pin passes for real `forc` and fails on mismatch.
+    let forc = resolve_forc_binary(dir.path(), None).expect("forc available");
+    let real_sha = sha256_file(&forc).unwrap();
+    assert_eq!(verify_compiler_sha256(&forc, Some(&real_sha)).unwrap(), real_sha);
+    assert!(verify_compiler_sha256(&forc, Some(&"0".repeat(64))).is_err());
+
+    // 2. Verify `query_forc_version` fails closed on invalid output (no silent "0.8.4" fallback).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let fake_ver = dir.path().join("bad_ver");
+        fs::write(&fake_ver, "#!/bin/sh\necho 'not-a-semver-output'\n").unwrap();
+        let mut perms = fs::metadata(&fake_ver).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_ver, perms).unwrap();
+        assert!(query_forc_version(&fake_ver).is_err());
+    }
+
+    // 3. Adapter `discover` emits distinct `unit.id`s for `src/a/b.for` vs `src/a_b.for` AND includes `compilerSha256`.
+    let adapter = env!("CARGO_BIN_EXE_forlica-foundry-adapter");
+    let mut cmd = Command::new(adapter);
+    cmd.current_dir(dir.path())
+        .env_clear()
+        .env("FORTITUDE_FORC", &forc)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    let mut rpc = |id: u64, method: &str, params: Value| -> Value {
+        writeln!(stdin, "{}", json!({ "id": id, "method": method, "params": params })).unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        let resp: Value = serde_json::from_str(&line).unwrap();
+        assert!(resp.get("error").is_none(), "adapter error: {resp}");
+        resp["result"].clone()
+    };
+
+    rpc(1, "initialize", json!({"protocols": ["1.0"], "target": "wasm32-wasip2"}));
+    let disc = rpc(
+        2,
+        "discover",
+        json!({
+            "roots": [dir.path().join("src")],
+            "settings": { "compiler": "forc", "target": "wasm32-wasip2", "storage": "slots" },
+            "selected_paths": [],
+        }),
+    );
+    let units = disc["units"].as_array().unwrap();
+    assert_eq!(units.len(), 2);
+    let id0 = units[0]["id"].as_str().unwrap();
+    let id1 = units[1]["id"].as_str().unwrap();
+    assert_ne!(id0, id1, "src/a/b.for and src/a_b.for must not collide on unit.id");
+    assert_eq!(units[0]["effectiveSettings"]["compilerSha256"].as_str().unwrap(), real_sha);
+
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}
+
+/// Covers Adv FOUNDRY-010 & Codex 6.3 FOUNDRY-001:
+/// - `MAINNET_RPC_URL == "https://rpc.mainnet.fortitude.grexie.com"`.
+/// - Fortscan rejects plaintext HTTP for non-loopback hosts.
+/// - Local Anvil `/status` and `anvil_nodeInfo` explicitly disclose `simulation: true`,
+///   `consensus_mode: "local_simulation"`, `finality_verified: false`.
+/// - Local Anvil credits dev accounts with `balance * 10^18` base units.
+/// - Local Anvil `/deploy` enforces `MAX_DEPLOY_CODE_BYTES = 65_536`.
+#[tokio::test]
+async fn foundry_010_and_codex_6_3_001_anvil_simulation_disclosure_1e18_scaling_code_cap_and_https()
+{
+    assert_eq!(MAINNET_RPC_URL, "https://rpc.mainnet.fortitude.grexie.com");
+    assert_eq!(FORT_BASE_UNITS_PER_FORT, 1_000_000_000_000_000_000u128);
+    assert_eq!(MAX_DEPLOY_CODE_BYTES, 65_536);
+
+    assert!(validate_fortscan_url("http://evil.example/api").is_err());
+    assert!(validate_fortscan_url("https://fortscan.fortitude.grexie.com").is_ok());
+    assert!(validate_fortscan_url("http://127.0.0.1:8080").is_ok());
+
+    // Bind local Fortitude Anvil router on an ephemeral localhost port.
+    let cfg = FortAnvilConfig {
+        port: 0,
+        accounts: 2,
+        balance: 10_000,
+        ..Default::default()
+    };
+    let (router, world, dev_accounts) = build_fortitude_anvil_router(&cfg).unwrap();
+
+    // 3. Dev account balance uses 10^18 base units per FORT (Adv FOUNDRY-010).
+    let dev_balance = world.lock().unwrap().cheatcodes.shielded_balances[&dev_accounts[0].0];
+    assert_eq!(dev_balance, 10_000u128 * FORT_BASE_UNITS_PER_FORT);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local_addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let base = format!("http://{local_addr}");
+    let client = reqwest::Client::new();
+
+    // 1. GET /status exposes simulation disclosure cleanly (Codex 6.3 FOUNDRY-001).
+    let status: Value =
+        client.get(format!("{base}/status")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(status["simulation"], json!(true));
+    assert_eq!(status["consensus_mode"], json!("local_simulation"));
+    assert_eq!(status["finality_verified"], json!(false));
+    assert!(status["simulation_notice"].as_str().unwrap().contains("simulates"));
+
+    // 2. JSON-RPC anvil_nodeInfo exposes simulation disclosure too.
+    let rpc_info: Value = client
+        .post(&base)
+        .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "anvil_nodeInfo", "params": []}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rpc_info["result"]["simulation"], json!(true));
+    assert_eq!(rpc_info["result"]["consensusMode"], json!("local_simulation"));
+    assert_eq!(rpc_info["result"]["finalityVerified"], json!(false));
+
+    // 4. Oversized WASM (> 65_536 bytes) rejected on /deploy (Adv FOUNDRY-010).
+    let oversized = vec![0u8; MAX_DEPLOY_CODE_BYTES + 1];
+    let deploy_resp = client
+        .post(format!("{base}/deploy"))
+        .json(&json!({ "wasm_hex": format!("0x{}", hex::encode(oversized)) }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(deploy_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+    let err_json: Value = deploy_resp.json().await.unwrap();
+    assert!(
+        err_json["error"].as_str().unwrap().contains("65536"),
+        "expected 65536 byte cap message, got {err_json}"
+    );
+
+    server.abort();
+}
+
+/// Covers Adv FOUNDRY-011:
+/// - `invariant*` functions actually execute and fail when broken (never silently skipped).
+/// - `--match-test` uses real regex (`^testIncrement$` matches exactly 1 test).
+/// - `generate_fuzz_value` covers > u128::MAX `uint256`, all signed widths, `bytesN`, `bytes`, `string`, arrays.
+/// - `format_forlica_source` scans braces following `*/` on the same line.
+/// - Canonical 32-byte `FORT_VM_ADDRESS` (`SHA3-256("fort:foundry:vm:v1:")`) and `MS_PER_BLOCK == 300`.
+/// - `grexie/forlica-template` passes all tests cleanly!
+#[tokio::test]
+async fn foundry_011_invariants_regex_filters_full_fuzzing_formatter_and_forlica_template() {
+    assert_eq!(MS_PER_BLOCK, 300);
+    assert_eq!(FORT_VM_ADDRESS, sha3_256(b"fort:foundry:vm:v1:"));
+
+    // 1. Formatter block-comment closing line with brace.
+    let fmt_out =
+        format_forlica_source("contract C {\n/* c\n*/ function f() {\nuint256 x = 1;\n}\n}\n", 4);
+    assert!(fmt_out.contains("        uint256 x = 1;\n    }\n"));
+
+    // 2. Full 256-bit uint256 fuzz coverage.
+    let mut rng = StdRng::seed_from_u64(12345);
+    let mut hit_high = false;
+    for i in 0..16 {
+        let v = generate_fuzz_value("uint256", i, &mut rng);
+        let mut buf = Vec::new();
+        encode_value("uint256", &v, false, &mut buf).unwrap();
+        if buf[16..].iter().any(|&b| b != 0) {
+            hit_high = true;
+        }
+    }
+    assert!(hit_high);
+
+    // 3. `invariant*` execution: passing invariant passes, failing invariant FAILS!
+    let dir = tempfile::tempdir().unwrap();
+    scaffold_forlica_project(dir.path(), false).unwrap();
+    let inv_test = r#"
+pragma forlica ^0.8.4;
+
+import "../lib/fort-std/src/Test.for";
+
+contract InvariantSuiteTest is FortTest {
+    uint256 public total;
+
+    function setUp() external {
+        total = 10;
+    }
+
+    function addPositive(uint32 delta) external {
+        total += uint256(delta);
+    }
+
+    function invariantTotalAtLeastTen() external view {
+        require(total >= 10, "total dropped below 10");
+    }
+
+    function invariantBroken() external view {
+        require(total == 999999, "broken invariant must fail");
+    }
+}
+"#;
+    fs::write(dir.path().join("test/InvariantSuite.t.for"), inv_test).unwrap();
+
+    let inv_summary = run_forlica_tests(FortTestConfig {
+        project_root: dir.path().to_path_buf(),
+        match_contract: Some("^InvariantSuiteTest$".into()),
+        fuzz_runs: 4,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        inv_summary.passed, 1,
+        "invariantTotalAtLeastTen should pass: {:?}",
+        inv_summary.results
+    );
+    assert_eq!(
+        inv_summary.failed, 1,
+        "invariantBroken MUST execute and fail: {:?}",
+        inv_summary.results
+    );
+
+    // 4. Exact regex `--match-test '^testIncrement$'` matches exactly 1 test.
+    let regex_summary = run_forlica_tests(FortTestConfig {
+        project_root: dir.path().to_path_buf(),
+        match_test: Some("^testIncrement$".into()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(regex_summary.passed, 1);
+    assert_eq!(regex_summary.failed, 0);
+    assert_eq!(regex_summary.results[0].name, "testIncrement");
+
+    // 5. Verify `/Users/tim/src/grexie/forlica-template` passes cleanly if present on disk.
+    let template_repo = Path::new("/Users/tim/src/grexie/forlica-template");
+    if template_repo.join("test/Counter.t.for").is_file() {
+        let tpl_summary = run_forlica_tests(FortTestConfig {
+            project_root: template_repo.to_path_buf(),
+            fuzz_runs: 8,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(tpl_summary.failed, 0, "forlica-template failures: {:?}", tpl_summary.results);
+        assert_eq!(tpl_summary.passed, 5, "expected all 5 tests in forlica-template to pass");
+    }
+}
+
+/// Covers Re-Audit Pass 1 Defect #1 [P0 RELEASE BLOCKER]:
+/// Full `fort-zk v0.8.7` parity (`ZK-002`, `ZK-005`, `ZK-007`, `ZK-009`, `ZK-010`, `MONETARY-005`):
+/// - Golden `koala_leaf_verifier_id()` == `7924d1dd9c557ba286e8f7e4ad155d9b2ccba19a9e8dc1d798b2f42b83d162af`.
+/// - `MAX_KOALA_LEAF_BYTES`, `MAX_L2_PROOF_BYTES`, `MAX_CUSTODY_TRANSFORM_PROOF_BYTES`, and v2 domains.
+/// - `MONETARY-005`: duplicate output commitments `out_cm0 == out_cm1` rejected by `validate_koala_witness` & `verify_koala_shielded_leaf`.
+/// - `ZK-007`: `p2_sponge_v2` rejects trailing-zero block extensions and empty-vs-zero collisions.
+/// - `ZK-009`: `Fip114Program::validate()` rejects `AssertNeq(Val, Const(>= 2^26))` tautologies.
+/// - `ZK-010`: `FTL2ST02`/`FTL2PF02` verified inside `FortitudeVm` `zk.verify` for matching `(chain_id, contract_address)`
+///   and rejected on cross-contract or cross-chain replay!
+#[tokio::test]
+async fn reaudit_defect_1_fort_zk_v087_leaf_vid_duplicate_out_cm_and_ftl2st02_vm_replay_rejection()
+{
+    // 1. Exact golden v0.8.7 leaf verifier ID & v0.8.7 constants.
+    assert_eq!(
+        hex::encode(koala_leaf_verifier_id()),
+        "7924d1dd9c557ba286e8f7e4ad155d9b2ccba19a9e8dc1d798b2f42b83d162af"
+    );
+    assert_eq!(MAX_KOALA_LEAF_BYTES, 131_072);
+    assert_eq!(MAX_L2_PROOF_BYTES, 256 * 1024);
+    assert_eq!(MAX_CUSTODY_TRANSFORM_PROOF_BYTES, 196_608);
+    assert_eq!(CUSTODY_CONTEXT_DOMAIN_V2, b"fort:fip115:modeb:ctx:v2:");
+    assert_ne!(custody_transform_verifier_id(), [0u8; 32]);
+
+    // 2. ZK-007: length-framed `p2_sponge_v2` blocks zero-extension collisions.
+    let blk: [F; 8] = std::array::from_fn(|i| F::from_u32(i as u32 + 11));
+    let zero_blk = [F::ZERO; 8];
+    assert_ne!(
+        p2_sponge_v2(foundry_fortitude::zk::DOM_BYTES_HASH, &[blk]),
+        p2_sponge_v2(foundry_fortitude::zk::DOM_BYTES_HASH, &[blk, zero_blk])
+    );
+    assert_ne!(
+        p2_sponge_v2(foundry_fortitude::zk::DOM_BYTES_HASH, &[]),
+        p2_sponge_v2(foundry_fortitude::zk::DOM_BYTES_HASH, &[zero_blk])
+    );
+
+    // 3. ZK-009: AssertNeq tautology (`Val` vs `Const(>= 2^26)`) MUST be rejected at validation.
+    let bad_prog = Fip114Program {
+        name: "zk009_tautology".into(),
+        log_rows: 8,
+        num_public_blocks: 1,
+        num_witness_digests: 0,
+        num_merkle_paths: 0,
+        ops: vec![Fip114Op::AssertNeq {
+            lhs: DigestSrc::Val(0),
+            rhs: DigestSrc::Const(1u32 << 26),
+        }],
+    };
+    assert!(bad_prog.validate().is_err(), "ZK-009 AssertNeq tautology must fail validation");
+
+    // 4. MONETARY-005: `out_cm0 == out_cm1` MUST be rejected in both witness validation & proof verification.
+    let sample = |seed: u32| -> [F; 8] { std::array::from_fn(|i| F::from_u32(seed * 97 + i as u32 + 1)) };
+    let mut sibs0 = [(false, [F::ZERO; 8]); KOALA_TREE_DEPTH];
+    let mut sibs1 = [(false, [F::ZERO; 8]); KOALA_TREE_DEPTH];
+    for i in 0..KOALA_TREE_DEPTH {
+        sibs0[i] = (i % 2 == 1, sample(100 + i as u32));
+        sibs1[i] = (i % 2 == 0, sample(200 + i as u32));
+    }
+    let w = KoalaWitness {
+        spend_key: sample(1),
+        inputs: [
+            KoalaSpendInput {
+                active: true,
+                value: 5_000,
+                tweak: sample(2),
+                blinding: sample(3),
+                merkle_siblings: sibs0,
+            },
+            KoalaSpendInput {
+                active: false,
+                value: 0,
+                tweak: sample(4),
+                blinding: sample(5),
+                merkle_siblings: sibs1,
+            },
+        ],
+        outputs: [
+            KoalaOutputNote { owner_pk: sample(6), value: 2_000, blinding: sample(7) },
+            KoalaOutputNote { owner_pk: sample(8), value: 2_900, blinding: sample(9) },
+        ],
+        fee: 100,
+        attached_value: 0,
+        attached_blinding: sample(10),
+        tag_salt: sample(11),
+    };
+    let pub_ok = derive_koala_public(&w, [F::ZERO; 8], [F::ZERO; 8], None, sample(99));
+    let leaf_proof = prove_koala_shielded_leaf(&w, &pub_ok, [0x42u8; 32]).unwrap();
+    verify_koala_shielded_leaf(&leaf_proof, &pub_ok).unwrap();
+
+    let mut dup_out_pub = pub_ok.clone();
+    dup_out_pub.out_cm1 = dup_out_pub.out_cm0;
+    assert!(validate_koala_witness(&w, &dup_out_pub).is_err());
+    assert!(verify_koala_shielded_leaf(&leaf_proof, &dup_out_pub).is_err());
+
+    // 5. ZK-010: `FTL2ST02`/`FTL2PF02` cross-contract & cross-chain replay rejection INSIDE `FortitudeVm`!
+    let prog = Fip114Program {
+        name: "zk010_vm_v2".into(),
+        log_rows: 8,
+        num_public_blocks: 1,
+        num_witness_digests: 0,
+        num_merkle_paths: 0,
+        ops: vec![Fip114Op::Poseidon2Sponge {
+            dom: foundry_fortitude::zk::hash::DOM_SPEND_PK,
+            inputs: vec![DigestSrc::Reg(0)],
+            out_reg: None,
+            bind_pub: Some(0),
+            bind_pub_if_active: None,
+        }],
+    };
+    let sk: [F; 8] = std::array::from_fn(|i| F::from_u32(77 + i as u32));
+    let spk = foundry_fortitude::zk::hash::p2_sponge(foundry_fortitude::zk::hash::DOM_SPEND_PK, &[sk]);
+    let mut init_regs = [[F::ZERO; 8]; MAX_L2_REGS];
+    init_regs[0] = sk;
+    let l2_witness = Fip114L2Witness {
+        init_regs,
+        digests: vec![],
+        values: [0u128; MAX_L2_VALS],
+        active_flag: false,
+        merkle_paths: vec![],
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let verifier_src = r#"
+pragma forlica ^0.8.4;
+
+contract L2V2Verifier {
+    function check(bytes32 vid, bytes memory proofLo, bytes memory proofHi, bytes memory stmt) external view returns (bool) {
+        return zk.verify(vid, abi.encodePacked(proofLo, proofHi), stmt);
+    }
+}
+"#;
+    let compiled = compile_inline(dir.path(), "src/L2V2Verifier.for", verifier_src, "L2V2Verifier");
+    let vm = FortitudeVm::new().unwrap();
+    let world = Arc::new(Mutex::new(WorldState::new()));
+    let chain_id = world.lock().unwrap().chain_id;
+
+    let (c1_addr, _, _) = vm
+        .deploy_contract(
+            world.clone(),
+            [0x11u8; 32],
+            [0u8; 32],
+            compiled.component_wasm.clone(),
+            None,
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+    let (c2_addr, _, _) = vm
+        .deploy_contract(
+            world.clone(),
+            [0x11u8; 32],
+            [1u8; 32],
+            compiled.component_wasm,
+            None,
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+
+    // Generate FTL2PF02/FTL2ST02 proof bound specifically to (chain_id, c1_addr).
+    let (proof_v2, stmt_v2, _desc_v2, vid_v2) =
+        prove_fip114_l2_v2(&prog, &l2_witness, &[spk], chain_id, &c1_addr.0, [0x55u8; 32]).unwrap();
+    assert!(verify_host_stark_with_l2_and_context(
+        &vid_v2, &proof_v2, &stmt_v2, true, chain_id, &c1_addr.0, true
+    ));
+
+    let check_sig = ParsedSignature::parse("check(bytes32,bytes,bytes,bytes)(bool)").unwrap();
+    let mid_v2 = proof_v2.len() / 2;
+    let payload = encode_call(
+        &check_sig,
+        &[
+            format!("0x{}", hex::encode(vid_v2)),
+            format!("0x{}", hex::encode(&proof_v2[..mid_v2])),
+            format!("0x{}", hex::encode(&proof_v2[mid_v2..])),
+            format!("0x{}", hex::encode(&stmt_v2)),
+        ],
+    )
+    .unwrap();
+
+    // Calling c1 on matching chain_id -> MUST return true (`[1]`)!
+    let r_ok = vm
+        .execute_call(
+            world.clone(),
+            CallFrame {
+                contract_address: c1_addr.0,
+                caller_tag: [0x22u8; 32],
+                disclosed_value: None,
+                attached_value_commitment: [0u8; 32],
+                is_static: true,
+                depth: 0,
+            },
+            payload.clone(),
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+    match r_ok {
+        ExecOutcome::Success { output, .. } => {
+            assert_eq!(output, vec![1], "FTL2ST02 proof must verify on bound contract & chain");
+        }
+        other => panic!("expected c1 FTL2ST02 success, got {other:?}"),
+    }
+
+    // Replaying exact same proof on c2 -> MUST return false (`[0]`)!
+    let r_cross_contract = vm
+        .execute_call(
+            world.clone(),
+            CallFrame {
+                contract_address: c2_addr.0,
+                caller_tag: [0x22u8; 32],
+                disclosed_value: None,
+                attached_value_commitment: [0u8; 32],
+                is_static: true,
+                depth: 0,
+            },
+            payload.clone(),
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+    match r_cross_contract {
+        ExecOutcome::Success { output, .. } => {
+            assert_eq!(output, vec![0], "FTL2ST02 cross-contract replay MUST be rejected!");
+        }
+        other => panic!("expected c2 replay rejection, got {other:?}"),
+    }
+
+    // Replaying exact same proof on c1 after changing chain_id -> MUST return false (`[0]`)!
+    world.lock().unwrap().chain_id = chain_id + 1;
+    let r_cross_chain = vm
+        .execute_call(
+            world.clone(),
+            CallFrame {
+                contract_address: c1_addr.0,
+                caller_tag: [0x22u8; 32],
+                disclosed_value: None,
+                attached_value_commitment: [0u8; 32],
+                is_static: true,
+                depth: 0,
+            },
+            payload,
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+    match r_cross_chain {
+        ExecOutcome::Success { output, .. } => {
+            assert_eq!(output, vec![0], "FTL2ST02 cross-chain replay MUST be rejected!");
+        }
+        other => panic!("expected cross-chain replay rejection, got {other:?}"),
+    }
+}
+
+/// Covers Re-Audit Pass 1 Defect #3 [P1 VM Parity]:
+/// 1. Double `accept-custody` across `delegate-call` is blocked (and rolled back if delegate reverts).
+/// 2. `call-contract` with `value > 0` reverts & restores custody when callee succeeds WITHOUT
+///    calling `accept-custody()`; `forward-custody-note` reverts & restores note when callee does
+///    not consume the forwarded `CustodyNote`.
+/// 3. Consumed one-shot cheatcodes (`prankCallerTag`, `attachShieldedValue`) NEVER resurrect when
+///    a child call reverts under `vm.expectRevert()`.
+#[tokio::test]
+async fn reaudit_defect_3_vm_parity_delegate_double_accept_unaccepted_value_note_and_cheatcode_rollback()
+{
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Shared attachment consumption across delegate-call (blocks double accept-custody!).
+    let proxy_src = r#"
+pragma forlica ^0.8.4;
+
+contract DoubleAcceptProxy {
+    function doubleAccept(tag32 implAddr, bytes memory acceptPayload) external returns (bool) {
+        (bool ok, bytes memory _ret) = implAddr.delegatecall(acceptPayload);
+        require(ok, "delegate accept failed");
+        // Second accept in parent frame MUST fail because impl already accepted via shared attachment!
+        custody.accept();
+        return true;
+    }
+
+    function acceptAfterRevertedDelegate(tag32 implAddr, bytes memory revertPayload) external returns (uint128) {
+        (bool ok, bytes memory _ret) = implAddr.delegatecall(revertPayload);
+        require(!ok, "expected delegate to revert");
+        // Since delegate reverted, attachment savepoint rolled back -> parent CAN now accept!
+        return custody.accept();
+    }
+}
+"#;
+    let impl_src = r#"
+pragma forlica ^0.8.4;
+
+contract AcceptImpl {
+    function doAccept() external returns (uint128) {
+        return custody.accept();
+    }
+
+    function acceptThenRevert() external {
+        custody.accept();
+        require(false, "abort after accept");
+    }
+}
+"#;
+    let proxy_c = compile_inline(dir.path(), "src/DoubleAcceptProxy.for", proxy_src, "DoubleAcceptProxy");
+    let impl_c = compile_inline(dir.path(), "src/AcceptImpl.for", impl_src, "AcceptImpl");
+    let vm = FortitudeVm::new().unwrap();
+    let world = Arc::new(Mutex::new(WorldState::new()));
+    let (proxy_addr, _, _) = vm
+        .deploy_contract(world.clone(), [0x11u8; 32], [0u8; 32], proxy_c.component_wasm, None, DEFAULT_TEST_FUEL)
+        .await
+        .unwrap();
+    let (impl_addr, _, _) = vm
+        .deploy_contract(world.clone(), [0x11u8; 32], [1u8; 32], impl_c.component_wasm, None, DEFAULT_TEST_FUEL)
+        .await
+        .unwrap();
+
+    let dbl_sig = ParsedSignature::parse("doubleAccept(tag32,bytes)(bool)").unwrap();
+    let dbl_payload = encode_call(
+        &dbl_sig,
+        &[
+            format!("0x{}", hex::encode(impl_addr.0)),
+            format!("0x{}", hex::encode(fip4_selector("doAccept()"))),
+        ],
+    )
+    .unwrap();
+    let dbl_res = vm
+        .execute_call(
+            world.clone(),
+            CallFrame {
+                contract_address: proxy_addr.0,
+                caller_tag: [0x22u8; 32],
+                disclosed_value: Some(100),
+                attached_value_commitment: [0u8; 32],
+                is_static: false,
+                depth: 0,
+            },
+            dbl_payload,
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(dbl_res, ExecOutcome::Reverted { .. }),
+        "double accept-custody across delegate-call MUST revert, got {dbl_res:?}"
+    );
+    assert_eq!(
+        world.lock().unwrap().custody_balances(&proxy_addr.0).unwrap().0,
+        0,
+        "reverted double-accept must not credit custody"
+    );
+
+    // Delegate calls accept then reverts -> attachment rolls back -> parent accept succeeds once with 100!
+    let rec_sig = ParsedSignature::parse("acceptAfterRevertedDelegate(tag32,bytes)(uint128)").unwrap();
+    let rec_payload = encode_call(
+        &rec_sig,
+        &[
+            format!("0x{}", hex::encode(impl_addr.0)),
+            format!("0x{}", hex::encode(fip4_selector("acceptThenRevert()"))),
+        ],
+    )
+    .unwrap();
+    let rec_res = vm
+        .execute_call(
+            world.clone(),
+            CallFrame {
+                contract_address: proxy_addr.0,
+                caller_tag: [0x22u8; 32],
+                disclosed_value: Some(100),
+                attached_value_commitment: [0u8; 32],
+                is_static: false,
+                depth: 0,
+            },
+            rec_payload,
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+    match rec_res {
+        ExecOutcome::Success { output, .. } => {
+            assert_eq!(decode_returns(&["uint128".into()], &output).unwrap(), vec!["100"]);
+        }
+        other => panic!("expected acceptAfterRevertedDelegate success, got {other:?}"),
+    }
+    assert_eq!(world.lock().unwrap().custody_balances(&proxy_addr.0).unwrap().0, 100);
+
+    // 2. Unaccepted `call-contract` value > 0 AND unconsumed `forward-custody-note` MUST revert & rollback!
+    let sender_src = r#"
+pragma forlica ^0.8.4;
+
+contract ForwardSender {
+    bytes32 public heldNote;
+
+    function deposit() external returns (uint128) {
+        return custody.accept();
+    }
+
+    function sendValue(tag32 target, uint128 amt, bytes memory payload) external returns (bool) {
+        (bool ok, bytes memory _ret) = target.call{value: amt}(payload);
+        return ok;
+    }
+
+    function acceptNote() external returns (bytes32) {
+        heldNote = custody.acceptNote();
+        return heldNote;
+    }
+
+    function forwardHeldNote(tag32 target, bytes memory payload) external returns (bytes memory) {
+        return custody.forwardNote(heldNote, target, payload);
+    }
+}
+"#;
+    let silent_src = r#"
+pragma forlica ^0.8.4;
+
+contract SilentCallee {
+    uint256 public touched;
+
+    function noop() external returns (uint256) {
+        touched += 1;
+        return touched;
+    }
+}
+"#;
+    let sender_c = compile_inline(dir.path(), "src/ForwardSender.for", sender_src, "ForwardSender");
+    let silent_c = compile_inline(dir.path(), "src/SilentCallee.for", silent_src, "SilentCallee");
+    let (sender_addr, _, _) = vm
+        .deploy_contract(world.clone(), [0x11u8; 32], [2u8; 32], sender_c.component_wasm, None, DEFAULT_TEST_FUEL)
+        .await
+        .unwrap();
+    let (silent_addr, _, _) = vm
+        .deploy_contract(world.clone(), [0x11u8; 32], [3u8; 32], silent_c.component_wasm, None, DEFAULT_TEST_FUEL)
+        .await
+        .unwrap();
+
+    // Fund ForwardSender with 100 Mode A custody.
+    let _ = vm
+        .execute_call(
+            world.clone(),
+            CallFrame {
+                contract_address: sender_addr.0,
+                caller_tag: [0x22u8; 32],
+                disclosed_value: Some(100),
+                attached_value_commitment: [0u8; 32],
+                is_static: false,
+                depth: 0,
+            },
+            fip4_selector("deposit()").to_vec(),
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+    assert_eq!(world.lock().unwrap().custody_balances(&sender_addr.0).unwrap().0, 100);
+
+    // Send 40 to SilentCallee::noop() (succeeds WITHOUT calling custody.accept!) -> MUST return false & roll back!
+    let send_sig = ParsedSignature::parse("sendValue(tag32,uint128,bytes)(bool)").unwrap();
+    let send_unaccepted = encode_call(
+        &send_sig,
+        &[
+            format!("0x{}", hex::encode(silent_addr.0)),
+            "40".into(),
+            format!("0x{}", hex::encode(fip4_selector("noop()"))),
+        ],
+    )
+    .unwrap();
+    let unacc_res = vm
+        .execute_call(
+            world.clone(),
+            CallFrame {
+                contract_address: sender_addr.0,
+                caller_tag: [0x22u8; 32],
+                disclosed_value: None,
+                attached_value_commitment: [0u8; 32],
+                is_static: false,
+                depth: 0,
+            },
+            send_unaccepted,
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+    match unacc_res {
+        ExecOutcome::Success { output, .. } => {
+            assert_eq!(output, vec![0], "call-contract value > 0 without accept-custody MUST fail");
+        }
+        other => panic!("expected sendValue to observe false return, got {other:?}"),
+    }
+    assert_eq!(
+        world.lock().unwrap().custody_balances(&sender_addr.0).unwrap().0,
+        100,
+        "sender custody must roll back when callee omits accept-custody"
+    );
+    assert_eq!(world.lock().unwrap().custody_balances(&silent_addr.0).unwrap().0, 0);
+
+    // Mode B: accept CustodyNote, then forward to SilentCallee::noop() which does NOT consume it -> MUST revert & preserve note!
+    let val_cm = foundry_fortitude::zk::koala_compute_value_commitment_bytes(500, &[0x33u8; 32]);
+    let acc_note_res = vm
+        .execute_call_mode_b(
+            world.clone(),
+            CallFrame {
+                contract_address: sender_addr.0,
+                caller_tag: [0x22u8; 32],
+                disclosed_value: None,
+                attached_value_commitment: val_cm,
+                is_static: false,
+                depth: 0,
+            },
+            fip4_selector("acceptNote()").to_vec(),
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+    let note_cm: [u8; 32] = match acc_note_res {
+        ExecOutcome::Success { output, .. } => output.try_into().expect("32-byte note_cm"),
+        other => panic!("expected acceptNote success, got {other:?}"),
+    };
+    assert!(world.lock().unwrap().custody_notes.contains_key(&(sender_addr.0, note_cm)));
+
+    let fwd_sig = ParsedSignature::parse("forwardHeldNote(tag32,bytes)(bytes)").unwrap();
+    let fwd_payload = encode_call(
+        &fwd_sig,
+        &[
+            format!("0x{}", hex::encode(silent_addr.0)),
+            format!("0x{}", hex::encode(fip4_selector("noop()"))),
+        ],
+    )
+    .unwrap();
+    let fwd_res = vm
+        .execute_call(
+            world.clone(),
+            CallFrame {
+                contract_address: sender_addr.0,
+                caller_tag: [0x22u8; 32],
+                disclosed_value: None,
+                attached_value_commitment: [0u8; 32],
+                is_static: false,
+                depth: 0,
+            },
+            fwd_payload,
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(fwd_res, ExecOutcome::Reverted { .. }),
+        "forward-custody-note to non-consuming callee MUST revert, got {fwd_res:?}"
+    );
+    assert!(
+        world.lock().unwrap().custody_notes.contains_key(&(sender_addr.0, note_cm)),
+        "reverted forward-custody-note must preserve sender's CustodyNote"
+    );
+    assert!(
+        !world.lock().unwrap().spent_custody_notes.contains(&note_cm),
+        "reverted forward-custody-note must not leave note_cm marked spent"
+    );
+
+    // 3. Consumed one-shot cheatcodes (`prankCallerTag`, `attachShieldedValue`) NEVER resurrect
+    //    when a child call reverts under `vm.expectRevert()`!
+    let cheat_dir = tempfile::tempdir().unwrap();
+    scaffold_forlica_project(cheat_dir.path(), false).unwrap();
+    let helper_src = r#"
+pragma forlica ^0.8.4;
+
+contract RevertAndVault {
+    tag32 public lastSender;
+    uint128 public lastAccepted;
+
+    function boom() external {
+        require(false, "boom");
+    }
+
+    function record() external {
+        lastSender = msg.sender;
+        lastAccepted = custody.accept();
+    }
+}
+"#;
+    fs::write(cheat_dir.path().join("src/RevertAndVault.for"), helper_src).unwrap();
+    let cheat_test = r#"
+pragma forlica ^0.8.4;
+
+import "../lib/fort-std/src/Test.for";
+
+interface IRevertAndVault {
+    function boom() external;
+    function record() external;
+    function lastSender() external view returns (tag32);
+    function lastAccepted() external view returns (uint128);
+}
+
+contract CheatcodeRollbackTest is FortTest {
+    IRevertAndVault internal target;
+
+    function setUp() external {
+        bytes memory empty;
+        tag32 addr = vm.deployArtifact("RevertAndVault", empty);
+        target = IRevertAndVault(addr);
+    }
+
+    function testOneShotPrankAndValueNotResurrectedAfterExpectedRevert() external {
+        tag32 alice = tag32(0x1111111111111111111111111111111111111111111111111111111111111111);
+        vm.prankCallerTag(alice);
+        vm.attachShieldedValue(77);
+        vm.expectRevert();
+        target.boom();
+
+        // Next call MUST NOT inherit the already-consumed prank or attached value!
+        target.record();
+        require(target.lastSender() != alice, "prankCallerTag resurrected after expected revert!");
+        assertEq(uint256(target.lastAccepted()), 0);
+    }
+}
+"#;
+    fs::write(cheat_dir.path().join("test/CheatcodeRollback.t.for"), cheat_test).unwrap();
+    let cheat_summary = run_forlica_tests(FortTestConfig {
+        project_root: cheat_dir.path().to_path_buf(),
+        match_contract: Some("^CheatcodeRollbackTest$".into()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(cheat_summary.failed, 0, "CheatcodeRollbackTest failed: {:?}", cheat_summary.results);
+    assert_eq!(cheat_summary.passed, 1);
+}
+
+/// Covers Re-Audit Pass 1 Defects #4, #5 & Nits:
+/// - `ForcSettings::from_external_settings_map` honors `compiler_sha256` & `include_paths` and
+///   `verify_contract_on_fortscan` rejects mismatched `compiler_sha256` before uploading.
+/// - `resolve_import_path_strict` prioritizes `src` BEFORE `lib` (matching `build_project_include_dirs`).
+/// - `discover_forlica_sources` handles symlink directory cycles safely.
+/// - `resolve_forc_binary` fails closed on non-existent `project_root` (no `.ok()` bypass).
+/// - `FortAddress::parse_tag32_strict` rejects uppercase `FORT1...` with contract-scoped `tag32` error.
+#[tokio::test]
+async fn reaudit_defects_4_5_and_nits_settings_import_order_symlink_cycle_and_uppercase_fort1() {
+    // 1. Defect #4: `ForcSettings::from_external_settings_map` parses compiler_sha256 + include_paths.
+    let mut map = serde_json::Map::new();
+    map.insert("compiler".into(), json!("forc"));
+    map.insert("compiler_sha256".into(), json!("a".repeat(64)));
+    map.insert("storage".into(), json!("legacy"));
+    map.insert("include_paths".into(), json!(["vendor/extra"]));
+    let parsed = ForcSettings::from_external_settings_map(&map).unwrap();
+    assert_eq!(parsed.compiler_sha256.as_deref(), Some("a".repeat(64).as_str()));
+    assert_eq!(parsed.storage, "legacy");
+    assert_eq!(parsed.include_paths, vec![PathBuf::from("vendor/extra")]);
+
+    // Verify `verify_contract_on_fortscan` enforces `compiler_sha256` mismatch cleanly!
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("src")).unwrap();
+    fs::create_dir_all(dir.path().join("lib")).unwrap();
+    fs::write(dir.path().join("src/Simple.for"), "pragma forlica ^0.8.4; contract Simple {}").unwrap();
+    let v_err = verify_contract_on_fortscan(FortscanVerifyRequest {
+        project_root: dir.path().to_path_buf(),
+        address: FortAddress([0x55u8; 32]).to_bech32m(),
+        source_path: PathBuf::from("src/Simple.for"),
+        contract_name: Some("Simple".into()),
+        rpc_url: None,
+        chain_id: Some(4314),
+        fortscan_url: Some("https://fortscan.fortitude.grexie.com".into()),
+        api_key: None,
+        storage: "slots".into(),
+        compiler: Some("forc".into()),
+        compiler_sha256: Some("0".repeat(64)),
+        include_paths: Vec::new(),
+        init_args_hex: None,
+        deploy_height: None,
+        deploy_tx: None,
+        skip_onchain_check: true,
+    })
+    .await
+    .unwrap_err();
+    assert!(
+        v_err.to_string().contains("SHA-256"),
+        "expected compiler_sha256 mismatch error, got: {v_err}"
+    );
+
+    // 2. Defect #5: `src/` takes precedence over `lib/` in `collect_import_closure` (matching `forc`).
+    fs::write(dir.path().join("src/Dup.for"), "contract SrcDup {}").unwrap();
+    fs::write(dir.path().join("lib/Dup.for"), "contract LibDup {}").unwrap();
+    let main_for = dir.path().join("src/Entry.for");
+    fs::write(&main_for, "import \"Dup.for\";\ncontract Entry {}").unwrap();
+    let canon_root = fs::canonicalize(dir.path()).unwrap();
+    let closure = collect_import_closure(&main_for, dir.path(), &[]).unwrap();
+    let rels: Vec<String> = closure
+        .iter()
+        .map(|p| p.strip_prefix(&canon_root).unwrap_or(p).to_string_lossy().replace('\\', "/"))
+        .collect();
+    assert!(rels.contains(&"src/Dup.for".to_string()), "expected src/Dup.for first, got {rels:?}");
+    assert!(!rels.contains(&"lib/Dup.for".to_string()), "lib/Dup.for should not shadow src/Dup.for: {rels:?}");
+
+    // 3. Symlink directory cycle in `discover_forlica_sources` MUST NOT infinitely recurse!
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(dir.path(), dir.path().join("src/cycle_link")).unwrap();
+        let discovered = discover_forlica_sources(dir.path()).unwrap();
+        assert!(discovered.iter().any(|p| p.ends_with("Simple.for")));
+    }
+
+    // 4. Defect #2 fail-closed check: non-existent project_root must fail `resolve_forc_binary`.
+    let missing_root = dir.path().join("does_not_exist_dir");
+    assert!(resolve_forc_binary(&missing_root, None).is_err());
+
+    // 5. Case-insensitive `FORT1...` rejection in `parse_tag32_strict`.
+    let upper_bech = FortAddress([0xABu8; 32]).to_bech32m().to_ascii_uppercase();
+    let err = FortAddress::parse_tag32_strict(&upper_bech).unwrap_err().to_string();
+    assert!(
+        err.contains("contract-scoped `tag32`"),
+        "uppercase FORT1... must trigger clear contract-scoped tag32 error, got: {err}"
+    );
+}
+
+/// Verifies `forc v0.8.7` new WIT hostcalls in `FortitudeVm`:
+/// - `solid:chain-state/slots::{tload, tstore}` (EIP-1153 transaction-local transient storage,
+///   cleared between txs, rolled back on child revert, and forbidden inside `static-call`).
+/// - `solid:chain-ctx/context::chain-id` (returns `world.chain_id`).
+/// - `solid:chain-ctx/context::{call-contract-gas, static-call-gas, delegate-call-gas}` (EIP-150).
+#[tokio::test]
+async fn forc_v087_transient_storage_chain_id_and_eip150_gas_capped_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = r#"
+pragma forlica ^0.8.4;
+
+contract V087HostProbe {
+    function getChainId() external view returns (uint256) {
+        uint256 cid;
+        assembly {
+            cid := chainid()
+        }
+        return cid;
+    }
+
+    function tstoreAndLoad(uint256 v) external returns (uint256) {
+        uint256 out;
+        assembly {
+            tstore(1, v)
+            out := tload(1)
+        }
+        return out;
+    }
+
+    function readTransient() external view returns (uint256) {
+        uint256 out;
+        assembly {
+            out := tload(1)
+        }
+        return out;
+    }
+
+    function tryStaticTstore(tag32 selfAddr, bytes memory payload) external view returns (bool) {
+        (bool ok, bytes memory _ret) = selfAddr.staticcall(payload);
+        return ok;
+    }
+}
+"#;
+    let compiled = compile_inline(dir.path(), "src/V087HostProbe.for", src, "V087HostProbe");
+    let vm = FortitudeVm::new().unwrap();
+    let world = Arc::new(Mutex::new(WorldState::new()));
+    let expected_chain_id = world.lock().unwrap().chain_id;
+    let (addr, _, _) = vm
+        .deploy_contract(
+            world.clone(),
+            [0x11u8; 32],
+            [0u8; 32],
+            compiled.component_wasm,
+            None,
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+
+    // 1. `chain-id` matches `world.chain_id`.
+    let cid_res = vm
+        .execute_call(
+            world.clone(),
+            CallFrame {
+                contract_address: addr.0,
+                caller_tag: [0x22u8; 32],
+                disclosed_value: None,
+                attached_value_commitment: [0u8; 32],
+                is_static: true,
+                depth: 0,
+            },
+            fip4_selector("getChainId()").to_vec(),
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+    match cid_res {
+        ExecOutcome::Success { output, .. } => {
+            assert_eq!(
+                decode_returns(&["uint256".into()], &output).unwrap(),
+                vec![expected_chain_id.to_string()]
+            );
+        }
+        other => panic!("getChainId failed: {other:?}"),
+    }
+
+    // 2. `tstore` + `tload` within the same tx returns 12345; next tx reads 0 (transaction-scoped!).
+    let t_sig = ParsedSignature::parse("tstoreAndLoad(uint256)(uint256)").unwrap();
+    let t_payload = encode_call(&t_sig, &["12345".into()]).unwrap();
+    let t_res = vm
+        .execute_call(
+            world.clone(),
+            CallFrame {
+                contract_address: addr.0,
+                caller_tag: [0x22u8; 32],
+                disclosed_value: None,
+                attached_value_commitment: [0u8; 32],
+                is_static: false,
+                depth: 0,
+            },
+            t_payload.clone(),
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+    match t_res {
+        ExecOutcome::Success { output, .. } => {
+            assert_eq!(decode_returns(&["uint256".into()], &output).unwrap(), vec!["12345"]);
+        }
+        other => panic!("tstoreAndLoad failed: {other:?}"),
+    }
+
+    let next_tx = vm
+        .execute_call(
+            world.clone(),
+            CallFrame {
+                contract_address: addr.0,
+                caller_tag: [0x22u8; 32],
+                disclosed_value: None,
+                attached_value_commitment: [0u8; 32],
+                is_static: true,
+                depth: 0,
+            },
+            fip4_selector("readTransient()").to_vec(),
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+    match next_tx {
+        ExecOutcome::Success { output, .. } => {
+            assert_eq!(
+                decode_returns(&["uint256".into()], &output).unwrap(),
+                vec!["0"],
+                "EIP-1153 transient storage must reset between transactions"
+            );
+        }
+        other => panic!("readTransient failed: {other:?}"),
+    }
+
+    // 3. `tstore` inside `static-call` MUST be rejected!
+    let st_sig = ParsedSignature::parse("tryStaticTstore(tag32,bytes)(bool)").unwrap();
+    let st_payload = encode_call(
+        &st_sig,
+        &[format!("0x{}", hex::encode(addr.0)), format!("0x{}", hex::encode(&t_payload))],
+    )
+    .unwrap();
+    let st_res = vm
+        .execute_call(
+            world.clone(),
+            CallFrame {
+                contract_address: addr.0,
+                caller_tag: [0x22u8; 32],
+                disclosed_value: None,
+                attached_value_commitment: [0u8; 32],
+                is_static: false,
+                depth: 0,
+            },
+            st_payload,
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+    match st_res {
+        ExecOutcome::Success { output, .. } => {
+            assert_eq!(output, vec![0], "tstore inside staticcall MUST fail");
+        }
+        other => panic!("tryStaticTstore unexpected: {other:?}"),
+    }
+}

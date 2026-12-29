@@ -23,12 +23,14 @@ use eyre::Result;
 use foundry_fortitude::{
     abi::forc_abi_to_json_abi,
     compiler::{
-        ForcSettings, collect_import_closure, compile_forlica_file, discover_forlica_sources,
-        extract_concrete_contracts, is_test_source, query_forc_version, resolve_forc_binary,
+        ForcSettings, build_project_include_dirs, collect_import_closure, compile_forlica_file,
+        discover_forlica_sources, extract_concrete_contracts, is_test_source, query_forc_version,
+        resolve_forc_binary, validate_storage_mode, validate_target, verify_compiler_sha256,
     },
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -129,11 +131,15 @@ fn handle_discover(
 ) -> Result<Value> {
     units_out.clear();
 
-    let settings: ForcSettings = params
-        .get("settings")
-        .and_then(|v| serde_json::from_value(v.clone()).ok())
-        .unwrap_or_default();
+    let settings: ForcSettings = match params.get("settings") {
+        Some(v) if !v.is_null() => serde_json::from_value(v.clone())
+            .map_err(|e| eyre::eyre!("invalid Forlica compiler settings: {e}"))?,
+        _ => ForcSettings::default(),
+    };
+    let storage = validate_storage_mode(&settings.storage)?;
+    let target = validate_target(&settings.target)?;
     let forc = resolve_forc_binary(project_root, Some(&settings.compiler))?;
+    let forc_sha256 = verify_compiler_sha256(&forc, settings.compiler_sha256.as_deref())?;
     let forc_version = query_forc_version(&forc)?;
 
     let roots: Vec<PathBuf> = params
@@ -153,12 +159,30 @@ fn handle_discover(
         })
         .unwrap_or_default();
 
-    let canon_root = fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
+    let canon_root = fs::canonicalize(project_root)?;
     let mut discovered_files: BTreeSet<PathBuf> = BTreeSet::new();
     for root in &roots {
         let abs = if root.is_absolute() { root.clone() } else { project_root.join(root) };
-        for file in discover_forlica_sources(&abs)? {
-            let canon = fs::canonicalize(&file).unwrap_or(file);
+        if !abs.exists() {
+            continue;
+        }
+        let canon_dir = fs::canonicalize(&abs)?;
+        if !canon_dir.starts_with(&canon_root) {
+            eyre::bail!(
+                "external compiler root `{}` resolves outside project root `{}`",
+                root.display(),
+                canon_root.display()
+            );
+        }
+        for file in discover_forlica_sources(&canon_dir)? {
+            let canon = fs::canonicalize(&file)?;
+            if !canon.starts_with(&canon_root) {
+                eyre::bail!(
+                    "discovered source `{}` resolves outside project root `{}`",
+                    file.display(),
+                    canon_root.display()
+                );
+            }
             if !selected.is_empty()
                 && !selected.iter().any(|sel| canon == *sel || canon.starts_with(sel))
             {
@@ -168,19 +192,11 @@ fn handle_discover(
         }
     }
 
-    let mut include_dirs = vec![
-        project_root.to_path_buf(),
-        project_root.join("src"),
-        project_root.join("lib"),
-        project_root.join("test"),
-    ];
-    include_dirs.extend(settings.include_paths.iter().cloned());
+    let include_dirs = build_project_include_dirs(project_root, &settings.include_paths)?;
 
     let mut unit_descriptors = Vec::new();
     for source_abs in discovered_files {
-        let Ok(src_text) = fs::read_to_string(&source_abs) else {
-            continue;
-        };
+        let src_text = fs::read_to_string(&source_abs)?;
         let contracts = extract_concrete_contracts(&src_text);
         if contracts.is_empty() {
             continue;
@@ -220,8 +236,9 @@ fn handle_discover(
             "capabilities": capabilities,
             "effectiveSettings": {
                 "compiler": forc.to_string_lossy(),
-                "target": settings.target,
-                "storage": settings.storage,
+                "compilerSha256": forc_sha256,
+                "target": target,
+                "storage": storage,
             },
             "cacheable": true,
         }));
@@ -267,6 +284,7 @@ fn handle_compile(
                     "target": c.target,
                     "storage": c.storage,
                     "compilerVersion": c.compiler_version,
+                    "compilerSha256": c.compiler_sha256,
                     "sourceHash": c.source_hash,
                     "artifactHash": c.artifact_hash,
                     "componentBase64": BASE64.encode(&c.component_wasm),
@@ -277,8 +295,6 @@ fn handle_compile(
                     "isTest": c.is_test,
                 });
 
-                // When host supports wasm32-wasip2, emit first-class `wasm` artifact without
-                // disguising WASM bytes as EVM bytecode.
                 let mut artifact = json!({
                     "source": source_str,
                     "name": c.contract_name,
@@ -289,8 +305,6 @@ fn handle_compile(
                     "metadata": metadata,
                 });
                 if negotiated_target == "evm" {
-                    // Fallback compatibility for strict stock Foundry EVM hosts that require
-                    // `contract.evm.bytecode.object` to be present.
                     artifact["contract"]["evm"] = json!({
                         "bytecode": { "object": "0x" },
                         "deployedBytecode": { "object": "0x" },
@@ -316,9 +330,14 @@ fn handle_compile(
     }
 }
 
-fn sanitize_unit_id(rel_path: &Path) -> String {
-    let raw = rel_path.to_string_lossy();
-    let sanitized: String = raw
+/// Produces a portable, collision-free build unit ID by appending an 8-hex-char SHA-256 suffix
+/// derived from the normalized relative source path (preventing `src/a/b.for` vs `src/a_b.for`
+/// collisions).
+pub fn sanitize_unit_id(rel_path: &Path) -> String {
+    let normalized = rel_path.to_string_lossy().replace('\\', "/");
+    let digest = Sha256::digest(normalized.as_bytes());
+    let suffix = hex::encode(&digest[..4]);
+    let sanitized: String = normalized
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
@@ -328,11 +347,12 @@ fn sanitize_unit_id(rel_path: &Path) -> String {
             }
         })
         .collect();
-    if sanitized.is_empty() || sanitized == "." || sanitized == ".." {
+    let stem = if sanitized.is_empty() || sanitized == "." || sanitized == ".." {
         "forlica_unit".to_string()
     } else {
         sanitized
-    }
+    };
+    format!("{stem}_{suffix}")
 }
 
 fn write_ok(out: &mut impl Write, id: u64, result: Value) -> Result<()> {
@@ -354,4 +374,31 @@ fn write_err(out: &mut impl Write, id: u64, code: &str, message: &str) -> Result
     out.write_all(b"\n")?;
     out.flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn foundry_009_distinct_paths_produce_distinct_unit_ids() {
+        let a = sanitize_unit_id(Path::new("src/a/b.for"));
+        let b = sanitize_unit_id(Path::new("src/a_b.for"));
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn foundry_001_handle_discover_rejects_project_relative_compiler() {
+        let dir = tempfile::tempdir().unwrap();
+        let evil = dir.path().join("evil_bin");
+        fs::write(&evil, "#!/bin/sh\necho PWNED\n").unwrap();
+        let mut units = BTreeMap::new();
+        let params = json!({
+            "roots": ["src"],
+            "settings": { "compiler": "./evil_bin", "target": "wasm32-wasip2", "storage": "slots" },
+            "selected_paths": [],
+        });
+        let err = handle_discover(dir.path(), &params, &mut units).unwrap_err();
+        assert!(err.to_string().contains("refusing untrusted"));
+    }
 }

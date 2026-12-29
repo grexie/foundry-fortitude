@@ -7,7 +7,9 @@ use crate::{
     MARANAIA_CHAIN_ID,
     abi::{ParsedSignature, decode_returns, encode_args, encode_call},
     address::FortAddress,
-    compiler::{CompiledForlicaContract, resolve_fort_binary},
+    compiler::{
+        CompiledForlicaContract, resolve_fort_binary, validate_contract_name, validate_storage_mode,
+    },
     resolve_rpc_url,
 };
 use eyre::{Context, Result, bail};
@@ -19,6 +21,7 @@ use std::{
     process::Command,
     time::Duration,
 };
+use url::Url;
 
 /// HTTP client speaking the native Fortitude REST & JSON-RPC node API.
 #[derive(Clone, Debug)]
@@ -43,6 +46,13 @@ pub struct FortStatus {
     pub version: Option<String>,
     #[serde(default)]
     pub min_sdk_version: Option<String>,
+    /// `true` when connected to a local `anvil --network fortitude` simulation devnet.
+    #[serde(default)]
+    pub simulation: bool,
+    #[serde(default)]
+    pub consensus_mode: Option<String>,
+    #[serde(default)]
+    pub finality_verified: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,11 +80,44 @@ pub struct FortCodeInfo {
     pub height: u64,
 }
 
+/// Validates that an RPC URL uses `http://` or `https://` and cannot inject CLI flags.
+pub fn validate_rpc_url(raw: &str) -> Result<String> {
+    let resolved = resolve_rpc_url(raw);
+    let url = Url::parse(&resolved)
+        .wrap_err_with(|| format!("invalid Fortitude RPC URL `{resolved}`"))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        bail!("unsupported Fortitude RPC URL scheme `{}`: expected http or https", url.scheme());
+    }
+    Ok(resolved.trim_end_matches('/').to_string())
+}
+
+/// Validates a 32-byte deploy salt hex string (64 hex chars, optional `0x` prefix).
+pub fn validate_deploy_salt_hex(raw: &str) -> Result<String> {
+    let clean = raw
+        .trim()
+        .strip_prefix("0x")
+        .or_else(|| raw.trim().strip_prefix("0X"))
+        .unwrap_or(raw.trim());
+    if clean.len() != 64 || !clean.chars().all(|c| c.is_ascii_hexdigit()) {
+        bail!("invalid `--deploy-salt`: expected exactly 64 hex characters (32 bytes)");
+    }
+    Ok(clean.to_ascii_lowercase())
+}
+
+fn sanitize_cli_path(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    if s.starts_with('-') {
+        format!("./{s}")
+    } else {
+        s.into_owned()
+    }
+}
+
 impl FortitudeRpcClient {
     pub fn new(rpc_url_or_alias: &str) -> Result<Self> {
-        let resolved = resolve_rpc_url(rpc_url_or_alias);
+        let base_url = validate_rpc_url(rpc_url_or_alias)?;
         let http = Client::builder().timeout(Duration::from_secs(30)).build()?;
-        Ok(Self { base_url: resolved.trim_end_matches('/').to_string(), http })
+        Ok(Self { base_url, http })
     }
 
     pub fn base_url(&self) -> &str {
@@ -106,9 +149,10 @@ impl FortitudeRpcClient {
         caller_tag: Option<&str>,
         height: Option<u64>,
     ) -> Result<FortCallResponse> {
+        let target = FortAddress::parse_contract_address(to)?.to_bech32m();
         let url = format!("{}/call", self.base_url);
         let mut body = json!({
-            "to": to,
+            "to": target,
             "data_hex": hex::encode(data),
         });
         if let Some(tag) = caller_tag {
@@ -135,7 +179,8 @@ impl FortitudeRpcClient {
 
     /// Fetches on-chain code commitment metadata from `GET /code/<address>`.
     pub async fn get_code_info(&self, address: &str) -> Result<FortCodeInfo> {
-        let url = format!("{}/code/{}", self.base_url, address.trim());
+        let target = FortAddress::parse_contract_address(address)?.to_bech32m();
+        let url = format!("{}/code/{target}", self.base_url);
         let resp = self
             .http
             .get(&url)
@@ -150,7 +195,6 @@ impl FortitudeRpcClient {
                 val.get("error").and_then(|e| e.as_str()).unwrap_or("unknown error")
             );
         }
-        // Normalize both `code_hash` / `codeHash` and `has_code` / `code_len` shapes across node versions.
         let code_hash = val
             .get("code_hash")
             .or_else(|| val.get("codeHash"))
@@ -169,7 +213,7 @@ impl FortitudeRpcClient {
             .and_then(|v| v.as_bool())
             .unwrap_or_else(|| code_hash.is_some());
         Ok(FortCodeInfo {
-            address: address.trim().to_string(),
+            address: target,
             has_code,
             code_hash,
             code_size,
@@ -180,6 +224,9 @@ impl FortitudeRpcClient {
     /// Fetches a transaction receipt from `GET /receipt/<tx_hash>`.
     pub async fn get_receipt(&self, tx_hash: &str) -> Result<Value> {
         let clean = tx_hash.trim().trim_start_matches("0x").trim_start_matches("0X");
+        if clean.len() != 64 || !clean.chars().all(|c| c.is_ascii_hexdigit()) {
+            bail!("invalid transaction hash `{tx_hash}`: expected 64 hex characters");
+        }
         let url = format!("{}/receipt/{clean}", self.base_url);
         let resp = self
             .http
@@ -200,8 +247,12 @@ impl FortitudeRpcClient {
 
     /// Fetches a storage slot from `GET /storage/<address>/<slot_hex>`.
     pub async fn get_storage(&self, address: &str, slot_hex: &str) -> Result<Value> {
-        let clean_slot = slot_hex.trim().trim_start_matches("0x");
-        let url = format!("{}/storage/{}/{clean_slot}", self.base_url, address.trim());
+        let target = FortAddress::parse_contract_address(address)?.to_bech32m();
+        let clean_slot = slot_hex.trim().trim_start_matches("0x").trim_start_matches("0X");
+        if clean_slot.len() != 64 || !clean_slot.chars().all(|c| c.is_ascii_hexdigit()) {
+            bail!("invalid storage slot `{slot_hex}`: expected 64 hex characters");
+        }
+        let url = format!("{}/storage/{target}/{clean_slot}", self.base_url);
         let resp = self.http.get(&url).send().await?;
         let status = resp.status();
         let val: Value = resp.json().await?;
@@ -254,11 +305,12 @@ pub struct FortDeployRequest {
     pub project_root: PathBuf,
     pub rpc_url: String,
     pub wallet: Option<String>,
+    pub leaf_index: Option<u64>,
     pub contract: CompiledForlicaContract,
     pub constructor_args: Vec<String>,
     pub deploy_salt: Option<String>,
     pub gas_limit: Option<u64>,
-    pub fee: Option<u64>,
+    pub fee: Option<u128>,
     pub creator_init: bool,
     pub broadcast: bool,
     pub verify: bool,
@@ -278,6 +330,23 @@ pub struct FortDeployResult {
     pub rpc_url: String,
     pub chain_id: u64,
     pub raw_output: String,
+}
+
+/// Resolves the Fortitude wallet selector from an explicit CLI option or the `FORT_WALLET`
+/// environment variable.
+pub fn resolve_wallet_arg(explicit: Option<&str>) -> Result<String> {
+    if let Some(w) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(w.to_string());
+    }
+    if let Ok(env_w) = std::env::var("FORT_WALLET") {
+        let trimmed = env_w.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_string());
+        }
+    }
+    bail!(
+        "missing Fortitude wallet for broadcast: pass `--wallet <name|path>` or set `FORT_WALLET`"
+    )
 }
 
 /// Resolves a wallet name (`deployer` -> `~/.fortitude/wallets/deployer.json` or `./deployer.json`)
@@ -306,31 +375,232 @@ pub fn resolve_wallet_path(project_root: &Path, wallet: &str) -> PathBuf {
     direct
 }
 
+/// Discovers a spendable note `leaf_index` via `fort scan --wallet <wallet> --rpc <rpc>` when
+/// `--leaf-index` / `FORT_LEAF_INDEX` is not explicitly provided.
+pub fn discover_spendable_leaf_index(
+    fort_bin: &Path,
+    wallet_path: &Path,
+    rpc_url: &str,
+    min_value: u128,
+) -> Result<u64> {
+    let validated_rpc = validate_rpc_url(rpc_url)?;
+    let out = Command::new(fort_bin)
+        .arg("scan")
+        .arg("--wallet")
+        .arg(sanitize_cli_path(wallet_path))
+        .arg("--rpc")
+        .arg(&validated_rpc)
+        .output()
+        .wrap_err("failed to invoke `fort scan` for automatic --leaf-index discovery")?;
+    if !out.status.success() {
+        bail!(
+            "`fort scan` failed while discovering spendable note (--leaf-index): {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut best: Option<(u64, u128)> = None;
+    for line in stdout.lines() {
+        let mut leaf_opt = None;
+        let mut val_opt = None;
+        for tok in line.split_whitespace() {
+            if let Some(v) = tok.strip_prefix("leaf=") {
+                leaf_opt = v.parse::<u64>().ok();
+            } else if let Some(v) = tok.strip_prefix("value=") {
+                val_opt = v.parse::<u128>().ok();
+            }
+        }
+        if let (Some(leaf), Some(val)) = (leaf_opt, val_opt)
+            && val >= min_value
+            && best.is_none_or(|(_, best_val)| val > best_val)
+        {
+            best = Some((leaf, val));
+        }
+    }
+    best.map(|(leaf, _)| leaf).ok_or_else(|| {
+        eyre::eyre!(
+            "no shielded note with balance >= {min_value} base units found via `fort scan`; \
+             fund wallet `{}` or pass `--leaf-index <N>` explicitly",
+            wallet_path.display()
+        )
+    })
+}
+
+/// Encodes constructor / `init` (`0x00000000`) calldata for a compiled Forlica contract.
+/// Correctly initializes BOTH parameterized AND zero-argument constructors (`Grok FOUNDRY-002`).
+pub fn encode_init_calldata(
+    contract: &CompiledForlicaContract,
+    constructor_args: &[String],
+) -> Result<Option<Vec<u8>>> {
+    let ctor_entry = contract.abi.entries.iter().find(|e| e.kind == "constructor");
+    if let Some(ctor) = ctor_entry {
+        let types: Vec<String> = ctor.inputs.iter().map(|p| p.ty.clone()).collect();
+        let mut payload = vec![0u8, 0, 0, 0];
+        payload.extend_from_slice(&encode_args(&types, constructor_args)?);
+        Ok(Some(payload))
+    } else if !constructor_args.is_empty() {
+        bail!(
+            "constructor arguments supplied, but `{}` has no constructor",
+            contract.contract_name
+        );
+    } else {
+        Ok(None)
+    }
+}
+
+/// Constructs validated CLI arguments for `fort deploy` matching `fort-cli`'s exact clap parser.
+#[allow(clippy::too_many_arguments)]
+pub fn build_fort_deploy_args(
+    rpc_url: &str,
+    wallet_path: &Path,
+    wasm_path: &Path,
+    leaf_index: u64,
+    chain_id: u64,
+    storage: &str,
+    creator_init: bool,
+    init_calldata: Option<&[u8]>,
+    deploy_salt: Option<&str>,
+    gas_limit: Option<u64>,
+    fee: Option<u128>,
+    circuits_path: Option<&Path>,
+) -> Result<Vec<String>> {
+    let valid_rpc = validate_rpc_url(rpc_url)?;
+    let valid_storage = validate_storage_mode(storage)?;
+    let mut args = vec![
+        "deploy".to_string(),
+        "--rpc".to_string(),
+        valid_rpc,
+        "--wallet".to_string(),
+        sanitize_cli_path(wallet_path),
+        "--contract".to_string(),
+        sanitize_cli_path(wasm_path),
+        "--leaf-index".to_string(),
+        leaf_index.to_string(),
+        "--chain-id".to_string(),
+        chain_id.to_string(),
+        "--storage".to_string(),
+        valid_storage.to_string(),
+    ];
+    if creator_init || init_calldata.is_some() {
+        args.push("--creator-init".to_string());
+    }
+    if let Some(ic) = init_calldata {
+        if ic.len() < 4 || ic[..4] != [0, 0, 0, 0] {
+            bail!("init calldata must start with 4-byte FIP-4 init selector 0x00000000");
+        }
+        args.push("--init-calldata".to_string());
+        args.push(hex::encode(ic));
+    }
+    if let Some(salt) = deploy_salt {
+        let valid_salt = validate_deploy_salt_hex(salt)?;
+        args.push("--deploy-salt".to_string());
+        args.push(valid_salt);
+    }
+    if let Some(gas) = gas_limit {
+        args.push("--gas-limit".to_string());
+        args.push(gas.to_string());
+    }
+    if let Some(f) = fee {
+        args.push("--fee".to_string());
+        args.push(f.to_string());
+    }
+    if let Some(cp) = circuits_path {
+        args.push("--circuits".to_string());
+        args.push(sanitize_cli_path(cp));
+    }
+    Ok(args)
+}
+
+/// Constructs validated CLI arguments for `fort call` matching `fort-cli`'s exact clap parser.
+/// Always passes calldata via `--payload-file` (0600 temp file) rather than CLI argv (`FOUNDRY-010`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_fort_call_args(
+    rpc_url: &str,
+    wallet_path: &Path,
+    contract_addr: &str,
+    leaf_index: u64,
+    payload_file: &Path,
+    value: u128,
+    scoped: bool,
+    fee: Option<u128>,
+    gas_limit: Option<u64>,
+    chain_id: Option<u64>,
+) -> Result<Vec<String>> {
+    let valid_rpc = validate_rpc_url(rpc_url)?;
+    let canonical_contract = FortAddress::parse_contract_address(contract_addr)?.to_bech32m();
+    let mut args = vec![
+        "call".to_string(),
+        "--rpc".to_string(),
+        valid_rpc,
+        "--wallet".to_string(),
+        sanitize_cli_path(wallet_path),
+        "--contract".to_string(),
+        canonical_contract,
+        "--leaf-index".to_string(),
+        leaf_index.to_string(),
+        "--payload-file".to_string(),
+        sanitize_cli_path(payload_file),
+    ];
+    if value > 0 {
+        args.push("--value".to_string());
+        args.push(value.to_string());
+    }
+    if scoped {
+        args.push("--scoped".to_string());
+    }
+    if let Some(f) = fee {
+        args.push("--fee".to_string());
+        args.push(f.to_string());
+    }
+    if let Some(gas) = gas_limit {
+        args.push("--gas-limit".to_string());
+        args.push(gas.to_string());
+    }
+    if let Some(cid) = chain_id {
+        args.push("--chain-id".to_string());
+        args.push(cid.to_string());
+    }
+    Ok(args)
+}
+
+/// Writes sensitive calldata to a `0600` file on Unix so shielded payloads never appear in `ps`/argv.
+fn write_restricted_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, bytes)?;
+        Ok(())
+    }
+}
+
 /// Deploys a compiled Forlica contract to a Fortitude network (local Anvil devnet via HTTP `/deploy`,
 /// or live Maranaia/Mainnet via the native `fort deploy` SDK/CLI).
 pub async fn deploy_fortitude_contract(req: FortDeployRequest) -> Result<FortDeployResult> {
-    let rpc_url = resolve_rpc_url(&req.rpc_url);
+    validate_contract_name(&req.contract.contract_name)?;
+    let valid_storage = validate_storage_mode(&req.contract.storage)?;
+    let rpc_url = validate_rpc_url(&req.rpc_url)?;
     let client = FortitudeRpcClient::new(&rpc_url)?;
     let status = client.status().await.ok();
-    let chain_id = status.as_ref().map(|s| s.chain_id).filter(|&id| id != 0).unwrap_or(MARANAIA_CHAIN_ID);
+    let chain_id = status
+        .as_ref()
+        .map(|s| s.chain_id)
+        .filter(|&id| id != 0)
+        .unwrap_or(MARANAIA_CHAIN_ID);
 
-    // Encode constructor / init calldata using FIP-4 if constructor params exist.
-    let ctor_entry = req.contract.abi.entries.iter().find(|e| e.kind == "constructor");
-    let init_calldata = if let Some(ctor) = ctor_entry {
-        if !ctor.inputs.is_empty() || !req.constructor_args.is_empty() {
-            let types: Vec<String> = ctor.inputs.iter().map(|p| p.ty.clone()).collect();
-            let mut payload = vec![0u8, 0, 0, 0];
-            payload.extend_from_slice(&encode_args(&types, &req.constructor_args)?);
-            Some(payload)
-        } else {
-            None
-        }
-    } else if !req.constructor_args.is_empty() {
-        bail!("constructor arguments supplied, but `{}` has no constructor", req.contract.contract_name);
-    } else {
-        None
-    };
-
+    let init_calldata = encode_init_calldata(&req.contract, &req.constructor_args)?;
     let init_calldata_hex = init_calldata.as_ref().map(|b| format!("0x{}", hex::encode(b)));
 
     if !req.broadcast {
@@ -347,8 +617,8 @@ pub async fn deploy_fortitude_contract(req: FortDeployRequest) -> Result<FortDep
         });
     }
 
-    // Fast path for local `anvil --network fortitude` devnet exposing `POST /deploy`.
-    if rpc_url.starts_with("http://127.0.0.1") || rpc_url.starts_with("http://localhost") {
+    // Fast path ONLY for local `anvil --network fortitude` simulation devnet (`status.simulation == true`).
+    if status.as_ref().is_some_and(|s| s.simulation) {
         let local_url = format!("{}/deploy", rpc_url.trim_end_matches('/'));
         let mut body = json!({
             "wasm_hex": hex::encode(&req.contract.component_wasm),
@@ -358,75 +628,70 @@ pub async fn deploy_fortitude_contract(req: FortDeployRequest) -> Result<FortDep
             body["init_calldata_hex"] = json!(hex::encode(ic));
         }
         if let Some(ref salt) = req.deploy_salt {
-            body["salt_hex"] = json!(salt.trim_start_matches("0x"));
+            body["salt_hex"] = json!(validate_deploy_salt_hex(salt)?);
         }
-        if let Ok(resp) = Client::new().post(&local_url).json(&body).send().await
-            && resp.status().is_success()
-            && let Ok(val) = resp.json::<Value>().await
-        {
-            return Ok(FortDeployResult {
-                contract_name: req.contract.contract_name.clone(),
-                deployed_to: val.get("address").and_then(|v| v.as_str()).map(ToOwned::to_owned),
-                tx_hash: val.get("tx_hash").and_then(|v| v.as_str()).map(ToOwned::to_owned),
-                code_hash: req.contract.artifact_hash.clone(),
-                wasm_size: req.contract.component_wasm.len(),
-                init_calldata_hex,
-                rpc_url,
-                chain_id,
-                raw_output: serde_json::to_string_pretty(&val)?,
-            });
+        let resp = Client::new().post(&local_url).json(&body).send().await?;
+        let http_status = resp.status();
+        let val: Value = resp.json().await?;
+        if !http_status.is_success() {
+            bail!(
+                "local Anvil /deploy failed (HTTP {http_status}): {}",
+                val.get("error").and_then(|e| e.as_str()).unwrap_or("unknown error")
+            );
         }
+        return Ok(FortDeployResult {
+            contract_name: req.contract.contract_name.clone(),
+            deployed_to: val.get("address").and_then(|v| v.as_str()).map(ToOwned::to_owned),
+            tx_hash: val.get("tx_hash").and_then(|v| v.as_str()).map(ToOwned::to_owned),
+            code_hash: req.contract.artifact_hash.clone(),
+            wasm_size: req.contract.component_wasm.len(),
+            init_calldata_hex,
+            rpc_url,
+            chain_id,
+            raw_output: serde_json::to_string_pretty(&val)?,
+        });
     }
 
     // Live network deployment via native `fort deploy` (post-quantum ML-DSA-65 + shielded STARK proofs).
     let fort = resolve_fort_binary(&req.project_root, None)?;
-    let wallet_arg = req
-        .wallet
-        .as_deref()
-        .or_else(|| std::env::var("FORT_WALLET").ok().as_deref().map(|_| ""))
-        .map(str::to_owned)
-        .or_else(|| std::env::var("FORT_WALLET").ok())
-        .ok_or_else(|| {
-            eyre::eyre!(
-                "missing Fortitude wallet for broadcast: pass `--wallet <name|path>` or set `FORT_WALLET`"
-            )
-        })?;
+    let wallet_arg = resolve_wallet_arg(req.wallet.as_deref())?;
     let wallet_path = resolve_wallet_path(&req.project_root, &wallet_arg);
+
+    let fee_needed = req.fee.unwrap_or(50_000_000);
+    let leaf_index = match req.leaf_index.or_else(|| {
+        std::env::var("FORT_LEAF_INDEX").ok().and_then(|s| s.trim().parse::<u64>().ok())
+    }) {
+        Some(idx) => idx,
+        None => discover_spendable_leaf_index(&fort, &wallet_path, &rpc_url, fee_needed)?,
+    };
 
     let tmp = tempfile::tempdir()?;
     let wasm_path = tmp.path().join(format!("{}.wasm", req.contract.contract_name));
     std::fs::write(&wasm_path, &req.contract.component_wasm)?;
+    let circuits_path = if let Some(ref circuits) = req.contract.circuits {
+        let p = tmp.path().join(format!("{}.circuits.json", req.contract.contract_name));
+        std::fs::write(&p, serde_json::to_vec_pretty(circuits)?)?;
+        Some(p)
+    } else {
+        None
+    };
 
-    let mut cmd = Command::new(&fort);
-    cmd.arg("deploy")
-        .arg("--rpc")
-        .arg(&rpc_url)
-        .arg("--wallet")
-        .arg(&wallet_path)
-        .arg("--contract")
-        .arg(&wasm_path);
-    if req.creator_init || init_calldata.is_some() {
-        cmd.arg("--creator-init");
-    }
-    if let Some(ref ic) = init_calldata {
-        cmd.arg("--init-calldata").arg(hex::encode(ic));
-    }
-    if let Some(ref salt) = req.deploy_salt {
-        cmd.arg("--deploy-salt").arg(salt.trim_start_matches("0x"));
-    }
-    if let Some(gas) = req.gas_limit {
-        cmd.arg("--gas-limit").arg(gas.to_string());
-    }
-    if let Some(fee) = req.fee {
-        cmd.arg("--fee").arg(fee.to_string());
-    }
-    if let Some(ref circuits) = req.contract.circuits {
-        let circuits_path = tmp.path().join(format!("{}.circuits.json", req.contract.contract_name));
-        std::fs::write(&circuits_path, serde_json::to_vec_pretty(circuits)?)?;
-        cmd.arg("--circuits").arg(&circuits_path);
-    }
+    let argv = build_fort_deploy_args(
+        &rpc_url,
+        &wallet_path,
+        &wasm_path,
+        leaf_index,
+        chain_id,
+        valid_storage,
+        req.creator_init,
+        init_calldata.as_deref(),
+        req.deploy_salt.as_deref(),
+        req.gas_limit,
+        req.fee,
+        circuits_path.as_deref(),
+    )?;
 
-    let out = cmd.output().wrap_err("failed to execute `fort deploy`")?;
+    let out = Command::new(&fort).args(&argv).output().wrap_err("failed to execute `fort deploy`")?;
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();
     if !out.status.success() {
@@ -451,17 +716,20 @@ pub async fn deploy_fortitude_contract(req: FortDeployRequest) -> Result<FortDep
 }
 
 /// Sends a state-mutating shielded transaction to a Fortitude contract (`cast send`).
+#[allow(clippy::too_many_arguments)]
 pub async fn cast_send_fortitude(
     project_root: &Path,
     rpc_url: &str,
     wallet: Option<&str>,
+    leaf_index: Option<u64>,
     to: &str,
     sig_or_data: Option<&str>,
     args: &[String],
     scoped: bool,
     gas_limit: Option<u64>,
 ) -> Result<String> {
-    let resolved_rpc = resolve_rpc_url(rpc_url);
+    let resolved_rpc = validate_rpc_url(rpc_url)?;
+    let canonical_to = FortAddress::parse_contract_address(to)?.to_bech32m();
     let payload = match sig_or_data {
         Some(raw) if raw.starts_with("0x") || raw.starts_with("0X") => {
             hex::decode(raw.trim_start_matches("0x").trim_start_matches("0X"))?
@@ -473,48 +741,59 @@ pub async fn cast_send_fortitude(
         None => Vec::new(),
     };
 
-    // Fast path for local `anvil --network fortitude` devnet exposing `POST /tx`.
-    if resolved_rpc.starts_with("http://127.0.0.1") || resolved_rpc.starts_with("http://localhost") {
+    let client = FortitudeRpcClient::new(&resolved_rpc)?;
+    let status = client.status().await.ok();
+
+    // Fast path ONLY for local `anvil --network fortitude` simulation devnet (`status.simulation == true`).
+    if status.as_ref().is_some_and(|s| s.simulation) {
         let local_url = format!("{}/tx", resolved_rpc.trim_end_matches('/'));
         let body = json!({
-            "to": to,
+            "to": canonical_to,
             "data_hex": hex::encode(&payload),
             "caller_tag_hex": wallet.unwrap_or(""),
         });
-        if let Ok(resp) = Client::new().post(&local_url).json(&body).send().await
-            && resp.status().is_success()
-            && let Ok(val) = resp.json::<Value>().await
-        {
-            return Ok(serde_json::to_string_pretty(&val)?);
+        let resp = Client::new().post(&local_url).json(&body).send().await?;
+        let http_status = resp.status();
+        let val: Value = resp.json().await?;
+        if !http_status.is_success() {
+            bail!(
+                "local Anvil /tx failed (HTTP {http_status}): {}",
+                val.get("error").and_then(|e| e.as_str()).unwrap_or("unknown error")
+            );
         }
+        return Ok(serde_json::to_string_pretty(&val)?);
     }
 
     let fort = resolve_fort_binary(project_root, None)?;
-    let wallet_arg = wallet
-        .map(ToOwned::to_owned)
-        .or_else(|| std::env::var("FORT_WALLET").ok())
-        .ok_or_else(|| {
-            eyre::eyre!("missing Fortitude wallet: pass `--wallet <name|path>` or set `FORT_WALLET`")
-        })?;
+    let wallet_arg = resolve_wallet_arg(wallet)?;
     let wallet_path = resolve_wallet_path(project_root, &wallet_arg);
 
-    let mut cmd = Command::new(&fort);
-    cmd.arg("call")
-        .arg("--rpc")
-        .arg(&resolved_rpc)
-        .arg("--wallet")
-        .arg(&wallet_path)
-        .arg("--to")
-        .arg(to)
-        .arg("--data")
-        .arg(hex::encode(&payload));
-    if scoped {
-        cmd.arg("--scoped");
-    }
-    if let Some(gas) = gas_limit {
-        cmd.arg("--gas-limit").arg(gas.to_string());
-    }
-    let out = cmd.output().wrap_err("failed to execute `fort call`")?;
+    let resolved_leaf = match leaf_index.or_else(|| {
+        std::env::var("FORT_LEAF_INDEX").ok().and_then(|s| s.trim().parse::<u64>().ok())
+    }) {
+        Some(idx) => idx,
+        None => discover_spendable_leaf_index(&fort, &wallet_path, &resolved_rpc, 20_000_000)?,
+    };
+
+    let tmp = tempfile::tempdir()?;
+    let payload_file = tmp.path().join("calldata.bin");
+    write_restricted_file(&payload_file, &payload)?;
+
+    let chain_id = status.as_ref().map(|s| s.chain_id).filter(|&id| id != 0);
+    let argv = build_fort_call_args(
+        &resolved_rpc,
+        &wallet_path,
+        &canonical_to,
+        resolved_leaf,
+        &payload_file,
+        0,
+        scoped,
+        None,
+        gas_limit,
+        chain_id,
+    )?;
+
+    let out = Command::new(&fort).args(&argv).output().wrap_err("failed to execute `fort call`")?;
     if !out.status.success() {
         bail!(
             "`fort call` failed ({}):\n{}",
@@ -526,7 +805,7 @@ pub async fn cast_send_fortitude(
 }
 
 fn extract_fort1_address(text: &str) -> Option<String> {
-    for tok in text.split(|c: char| !(c.is_ascii_alphanumeric())) {
+    for tok in text.split(|c: char| !c.is_ascii_alphanumeric()) {
         if tok.starts_with("fort1") && FortAddress::is_fort_bech32(tok) {
             return Some(tok.to_string());
         }
@@ -547,4 +826,100 @@ fn extract_tx_hash(text: &str) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::abi::{ForcAbi, ForcAbiEntry};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn foundry_007_fort_deploy_and_call_argv_match_fort_cli() {
+        let contract_addr = FortAddress([0x55u8; 32]).to_bech32m();
+        let deploy_args = build_fort_deploy_args(
+            "https://rpc.testnet-maranaia.fortitude.grexie.com",
+            Path::new("/tmp/deployer.json"),
+            Path::new("/tmp/Counter.wasm"),
+            7,
+            4314,
+            "slots",
+            true,
+            Some(&[0, 0, 0, 0, 42, 0, 0, 0]),
+            Some(&"11".repeat(32)),
+            Some(5_000_000),
+            Some(50_000_000),
+            None,
+        )
+        .unwrap();
+        assert_eq!(deploy_args[0], "deploy");
+        assert!(deploy_args.windows(2).any(|w| w == ["--leaf-index", "7"]));
+        assert!(deploy_args.windows(2).any(|w| w == ["--storage", "slots"]));
+        assert!(deploy_args.contains(&"--creator-init".to_string()));
+
+        let call_args = build_fort_call_args(
+            "https://rpc.testnet-maranaia.fortitude.grexie.com",
+            Path::new("/tmp/deployer.json"),
+            &contract_addr,
+            7,
+            Path::new("/tmp/calldata.bin"),
+            0,
+            true,
+            None,
+            Some(2_000_000),
+            Some(4314),
+        )
+        .unwrap();
+        assert_eq!(call_args[0], "call");
+        assert!(call_args.windows(2).any(|w| w == ["--contract", &contract_addr]));
+        assert!(call_args.windows(2).any(|w| w == ["--leaf-index", "7"]));
+        assert!(call_args.windows(2).any(|w| w == ["--payload-file", "/tmp/calldata.bin"]));
+        assert!(!call_args.contains(&"--to".to_string()));
+        assert!(!call_args.contains(&"--data".to_string()));
+        assert!(!call_args.contains(&"--payload-hex".to_string()));
+    }
+
+    #[test]
+    fn grok_foundry_002_zero_arg_constructor_produces_init_selector() {
+        let compiled = CompiledForlicaContract {
+            source: PathBuf::from("src/ZeroCtor.for"),
+            contract_name: "ZeroCtor".to_string(),
+            compiler_version: "0.8.4".to_string(),
+            compiler_sha256: "00".repeat(32),
+            target: "wasm32-wasip2".to_string(),
+            storage: "slots".to_string(),
+            source_hash: "0x00".to_string(),
+            artifact_hash: "0x00".to_string(),
+            component_wasm: vec![],
+            solid_bytes: None,
+            abi: ForcAbi {
+                contract: "ZeroCtor".to_string(),
+                compiler: "forc".to_string(),
+                entries: vec![ForcAbiEntry {
+                    kind: "constructor".to_string(),
+                    name: "init".to_string(),
+                    signature: "init()".to_string(),
+                    selector: "0x00000000".to_string(),
+                    inputs: vec![],
+                    outputs: vec![],
+                    mutability: "mutable".to_string(),
+                    shielded: false,
+                }],
+            },
+            fip4_selectors: BTreeMap::new(),
+            storage_layout: None,
+            circuits: None,
+            is_test: false,
+        };
+        let init = encode_init_calldata(&compiled, &[]).unwrap();
+        assert_eq!(init, Some(vec![0, 0, 0, 0]));
+    }
+
+    #[test]
+    fn foundry_004_rejects_flag_injection_in_rpc_and_salt() {
+        assert!(validate_rpc_url("--evil-flag").is_err());
+        assert!(validate_deploy_salt_hex("--verify").is_err());
+        assert!(validate_deploy_salt_hex("1234").is_err());
+        assert!(validate_deploy_salt_hex(&format!("0x{}", "ab".repeat(32))).is_ok());
+    }
 }

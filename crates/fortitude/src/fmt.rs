@@ -29,16 +29,38 @@ pub fn format_forlica_source(source: &str, tab_width: usize) -> String {
         prev_blank = false;
 
         if in_block_comment {
-            for _ in 0..indent {
-                out.push_str(&indent_unit);
-            }
-            if trimmed.starts_with('*') {
-                out.push(' ');
-            }
-            out.push_str(trimmed);
-            out.push('\n');
-            if trimmed.contains("*/") {
-                in_block_comment = false;
+            if let Some(end_idx) = trimmed.find("*/") {
+                let remainder = &trimmed[end_idx + 2..];
+                let (rem_leading_closes, net_delta, reopens_block_comment) =
+                    scan_brace_delta(remainder);
+                // If the line starts immediately with `*/` followed by closing braces (e.g. `*/ }`),
+                // dedent the line cleanly; otherwise keep block-comment alignment.
+                let line_indent = if end_idx == 0 && rem_leading_closes > 0 {
+                    indent.saturating_sub(rem_leading_closes)
+                } else {
+                    indent
+                };
+                for _ in 0..line_indent {
+                    out.push_str(&indent_unit);
+                }
+                if trimmed.starts_with('*') && !trimmed.starts_with("*/") {
+                    out.push(' ');
+                }
+                out.push_str(trimmed);
+                out.push('\n');
+
+                let adjusted = (indent as isize) + net_delta;
+                indent = adjusted.max(0) as usize;
+                in_block_comment = reopens_block_comment;
+            } else {
+                for _ in 0..indent {
+                    out.push_str(&indent_unit);
+                }
+                if trimmed.starts_with('*') {
+                    out.push(' ');
+                }
+                out.push_str(trimmed);
+                out.push('\n');
             }
             continue;
         }
@@ -147,6 +169,26 @@ mod tests {
         assert_eq!(
             formatted,
             "pragma forlica ^0.8.4;\n\ncontract Counter {\n    uint256 public count;\n    function increment() external {\n        count += 1;\n    }\n}\n"
+        );
+    }
+
+    #[test]
+    fn formats_braces_following_block_comment_close_on_same_line() {
+        let src = "contract C {\n/*\ncomment\n*/ function f() external {\nuint256 x = 1;\n}\nfunction g() external {\n/* close\n*/ }\nfunction h() external {}\n}\n";
+        let formatted = format_forlica_source(src, 4);
+        assert_eq!(
+            formatted,
+            "contract C {\n    /*\n    comment\n    */ function f() external {\n        uint256 x = 1;\n    }\n    function g() external {\n        /* close\n    */ }\n    function h() external {}\n}\n"
+        );
+    }
+
+    #[test]
+    fn tracks_block_comment_reopened_on_closing_line() {
+        let src = "contract C {\n/* a\n*/ /* b\nstill comment { not a brace\n*/ function ok() external {\nreturn;\n}\n}\n";
+        let formatted = format_forlica_source(src, 4);
+        assert_eq!(
+            formatted,
+            "contract C {\n    /* a\n    */ /* b\n    still comment { not a brace\n    */ function ok() external {\n        return;\n    }\n}\n"
         );
     }
 }

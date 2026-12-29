@@ -30,14 +30,19 @@ fn end_to_end_external_compiler_adapter_protocol() {
     scaffold_forlica_project(dir.path(), false).unwrap();
 
     let adapter = env!("CARGO_BIN_EXE_forlica-foundry-adapter");
-    let mut child = Command::new(adapter)
-        .current_dir(dir.path())
+    let mut cmd = Command::new(adapter);
+    cmd.current_dir(dir.path())
         .env_clear()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn adapter");
+        .stderr(Stdio::piped());
+    if let Ok(forc) = std::env::var("FORTITUDE_FORC") {
+        cmd.env("FORTITUDE_FORC", forc);
+    }
+    if let Ok(path) = std::env::var("PATH") {
+        cmd.env("PATH", path);
+    }
+    let mut child = cmd.spawn().expect("spawn adapter");
 
     let mut stdin = child.stdin.take().unwrap();
     let mut stdout = BufReader::new(child.stdout.take().unwrap());

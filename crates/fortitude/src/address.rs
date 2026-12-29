@@ -43,42 +43,75 @@ impl FortAddress {
         Ok(addr)
     }
 
-    /// Parses either a canonical `fort1...` Bech32m address, a 32-byte `0x`-prefixed/raw hex
-    /// string, or a 20-byte EVM hex address left-padded with 12 zero bytes.
-    pub fn parse_flexible(s: &str) -> Result<Self> {
+    /// Parses a strict 32-byte contract-scoped `tag32` hex value (`0x<64-hex>` or `<64-hex>`).
+    ///
+    /// Deliberately REJECTS raw `fort1...` Bech32m addresses and 20-byte EVM addresses so users
+    /// never accidentally encode an unspendable raw wallet address into an FRC-20 / contract
+    /// `tag32` parameter.
+    pub fn parse_tag32_strict(s: &str) -> Result<Self> {
         let trimmed = s.trim();
-        if trimmed.starts_with("fort1") {
+        if trimmed.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("fort1")) {
+            bail!(
+                "refusing to encode raw Bech32m address `{trimmed}` as a contract-scoped `tag32`: \
+                 on Fortitude, contract balances and roles are keyed by per-contract `tag32` \
+                 pseudonyms (sending tokens to raw `fort1...` bytes permanently burns them). \
+                 Pass a 32-byte `0x<64-hex>` contract-scoped `tag32` instead"
+            );
+        }
+        let clean = trimmed
+            .strip_prefix("0x")
+            .or_else(|| trimmed.strip_prefix("0X"))
+            .unwrap_or(trimmed);
+        let bytes = hex::decode(clean)
+            .map_err(|e| eyre!("invalid 32-byte hex `tag32` `{trimmed}`: {e}"))?;
+        if bytes.len() == 20 {
+            bail!(
+                "refusing to zero-pad 20-byte EVM address `{trimmed}` into a 32-byte Fortitude `tag32`; \
+                 pass a full 32-byte `0x<64-hex>` contract-scoped `tag32`"
+            );
+        }
+        let arr: [u8; 32] = bytes.try_into().map_err(|v: Vec<u8>| {
+            eyre!("expected 32-byte hex `tag32`, got {} bytes", v.len())
+        })?;
+        Ok(Self(arr))
+    }
+
+    /// Parses a canonical contract target address (`fort1...` Bech32m or 32-byte hex).
+    /// Rejects 20-byte EVM addresses.
+    pub fn parse_contract_address(s: &str) -> Result<Self> {
+        let trimmed = s.trim();
+        if trimmed.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("fort1")) {
             return Self::from_bech32m(trimmed);
         }
-        let clean = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")).unwrap_or(trimmed);
+        let clean = trimmed
+            .strip_prefix("0x")
+            .or_else(|| trimmed.strip_prefix("0X"))
+            .unwrap_or(trimmed);
         let bytes = hex::decode(clean)
-            .map_err(|e| eyre!("invalid Fortitude address or tag32 `{trimmed}`: {e}"))?;
-        match bytes.len() {
-            32 => {
-                let mut arr = [0u8; 32];
-                arr.copy_from_slice(&bytes);
-                Ok(Self(arr))
-            }
-            20 => {
-                let mut arr = [0u8; 32];
-                arr[12..32].copy_from_slice(&bytes);
-                Ok(Self(arr))
-            }
-            n => bail!("expected 32-byte tag32/fort1 address (or 20-byte EVM address), got {n} bytes"),
-        }
+            .map_err(|e| eyre!("invalid Fortitude contract address `{trimmed}`: {e}"))?;
+        let arr: [u8; 32] = bytes.try_into().map_err(|v: Vec<u8>| {
+            eyre!("expected canonical `fort1...` or 32-byte hex contract address, got {} bytes", v.len())
+        })?;
+        Ok(Self(arr))
+    }
+
+    /// Parses either a canonical `fort1...` Bech32m address or a 32-byte `0x`-prefixed/raw hex
+    /// string (rejects 20-byte EVM hex addresses).
+    pub fn parse_flexible(s: &str) -> Result<Self> {
+        Self::parse_contract_address(s)
     }
 
     /// Returns `true` if the string looks like a canonical `fort1...` Bech32m address.
     pub fn is_fort_bech32(s: &str) -> bool {
         let t = s.trim();
-        t.starts_with("fort1") && Self::from_bech32m(t).is_ok()
+        t.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("fort1")) && Self::from_bech32m(t).is_ok()
     }
 
     /// Deterministically derives a contract address from `(creator_tag, salt, code_hash)` matching
-    /// `fort_crypto::Address::derive_contract`.
+    /// `fort_crypto::Address::derive_contract` (`SHA3-256("fort:contract:v1:" || creator || salt || code_hash)`).
     pub fn derive_contract(creator: &[u8; 32], salt: &[u8; 32], code_hash: &[u8; 32]) -> Self {
         let mut h = Sha3_256::new();
-        h.update(b"FORTITUDE_CONTRACT_V1");
+        h.update(b"fort:contract:v1:");
         h.update(creator);
         h.update(salt);
         h.update(code_hash);
@@ -123,9 +156,33 @@ mod tests {
     }
 
     #[test]
-    fn parse_20_byte_padded() {
-        let addr = FortAddress::parse_flexible("0x0000000000000000000000000000000000000001").unwrap();
-        assert_eq!(addr.0[31], 1);
-        assert_eq!(&addr.0[..12], &[0u8; 12]);
+    fn rejects_20_byte_evm_and_raw_bech32_as_tag32() {
+        let evm = "0x0000000000000000000000000000000000000001";
+        assert!(FortAddress::parse_flexible(evm).is_err());
+        assert!(FortAddress::parse_tag32_strict(evm).is_err());
+
+        let bech32 = FortAddress([0x11u8; 32]).to_bech32m();
+        assert!(FortAddress::parse_tag32_strict(&bech32).is_err());
+        assert_eq!(FortAddress::parse_contract_address(&bech32).unwrap(), FortAddress([0x11u8; 32]));
+
+        let tag32_hex = format!("0x{}", hex::encode([0x22u8; 32]));
+        assert_eq!(FortAddress::parse_tag32_strict(&tag32_hex).unwrap(), FortAddress([0x22u8; 32]));
+    }
+
+    #[test]
+    fn derive_contract_matches_production_domain_separator() {
+        let creator = [0x11u8; 32];
+        let salt = [0x22u8; 32];
+        let code_hash = [0x33u8; 32];
+        let derived = FortAddress::derive_contract(&creator, &salt, &code_hash);
+
+        // Must match fort_crypto::Address::derive_contract ("fort:contract:v1:").
+        let mut h = Sha3_256::new();
+        h.update(b"fort:contract:v1:");
+        h.update(creator);
+        h.update(salt);
+        h.update(code_hash);
+        let expected: [u8; 32] = h.finalize().into();
+        assert_eq!(derived.0, expected);
     }
 }

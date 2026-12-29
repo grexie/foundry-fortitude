@@ -105,9 +105,7 @@ impl BuildArgs {
 
         #[cfg(feature = "fortitude")]
         if config.networks.is_fortitude() && config.external_compilers.is_empty() {
-            if let Some(adapter) =
-                foundry_fortitude::compiler::resolve_adapter_binary(&config.root, None)
-            {
+            if foundry_fortitude::compiler::resolve_adapter_binary(&config.root, None).is_some() {
                 let mut settings = serde_json::Map::new();
                 settings.insert("compiler".to_string(), serde_json::Value::String("forc".to_string()));
                 settings.insert(
@@ -126,7 +124,7 @@ impl BuildArgs {
                 }
                 config.external_compilers.push(foundry_config::ExternalCompiler {
                     id: "forlica".to_string(),
-                    command: adapter,
+                    command: PathBuf::from("forlica-foundry-adapter"),
                     args: Vec::new(),
                     roots,
                     settings,

@@ -143,10 +143,15 @@ pub struct CreateArgs {
     #[arg(long, value_name = "WALLET", env = "FORT_WALLET")]
     pub wallet: Option<String>,
 
-    /// Fortitude storage backend (`slots` or `kv`).
+    /// Fortitude storage backend (`slots` or `legacy`; defaults to `foundry.toml` setting or `slots`).
     #[cfg(feature = "fortitude")]
-    #[arg(long = "fortitude.storage", value_name = "STORAGE", default_value = "slots")]
-    pub fortitude_storage: String,
+    #[arg(long = "fortitude.storage", value_name = "STORAGE")]
+    pub fortitude_storage: Option<String>,
+
+    /// Optional spendable shielded note leaf index for `fort deploy` (auto-discovered via `fort scan` if omitted).
+    #[cfg(feature = "fortitude")]
+    #[arg(long, value_name = "INDEX", env = "FORT_LEAF_INDEX")]
+    pub leaf_index: Option<u64>,
 
     /// Optional deterministic 32-byte deploy salt hex for Fortitude (`FORTDEP1`).
     #[cfg(feature = "fortitude")]
@@ -179,10 +184,23 @@ impl CreateArgs {
         } else {
             config.root.join(&source_rel)
         };
-        let settings = foundry_fortitude::compiler::ForcSettings {
-            storage: self.fortitude_storage.clone(),
-            ..Default::default()
+        foundry_fortitude::compiler::validate_contract_name(&self.contract.name)?;
+        let mut settings = if let Some(ext) = config.external_compilers.iter().find(|c| {
+            c.id == "forlica"
+                || c.settings
+                    .get("compiler")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| s == "forc")
+        }) {
+            foundry_fortitude::compiler::ForcSettings::from_external_settings_map(&ext.settings)?
+        } else {
+            foundry_fortitude::compiler::ForcSettings::default()
         };
+        if let Some(ref cli_storage) = self.fortitude_storage {
+            settings.storage =
+                foundry_fortitude::compiler::validate_storage_mode(cli_storage)?.to_string();
+        }
+        let valid_storage = settings.storage.clone();
         let compiled_list = foundry_fortitude::compiler::compile_forlica_file(
             &config.root,
             &source_abs,
@@ -215,6 +233,7 @@ impl CreateArgs {
                 project_root: config.root.clone(),
                 rpc_url: rpc_url.clone(),
                 wallet: self.wallet.clone(),
+                leaf_index: self.leaf_index,
                 contract,
                 constructor_args: ctor_args,
                 deploy_salt: self.deploy_salt.clone(),
@@ -260,8 +279,10 @@ impl CreateArgs {
                     chain_id: Some(result.chain_id),
                     fortscan_url: self.verifier.verifier_url,
                     api_key: self.verifier.verifier_api_key.or(self.eth.etherscan.key),
-                    storage: self.fortitude_storage,
-                    compiler: None,
+                    storage: valid_storage,
+                    compiler: Some(settings.compiler),
+                    compiler_sha256: settings.compiler_sha256,
+                    include_paths: settings.include_paths,
                     init_args_hex: result.init_calldata_hex,
                     deploy_height: None,
                     deploy_tx: result.tx_hash,
@@ -643,7 +664,7 @@ impl CreateArgs {
             #[cfg(feature = "fortitude")]
             network: None,
             #[cfg(feature = "fortitude")]
-            fortitude_storage: "slots".to_string(),
+            fortitude_storage: None,
         };
 
         // Check config for Etherscan API Keys to avoid preflight check failing if no
@@ -961,7 +982,7 @@ impl CreateArgs {
             #[cfg(feature = "fortitude")]
             network: None,
             #[cfg(feature = "fortitude")]
-            fortitude_storage: "slots".to_string(),
+            fortitude_storage: None,
         };
         // Load the full config (including foundry.toml) so the key used for resolution matches
         // what `verify.run()` will actually use, preventing a "Waiting for sourcify..." message

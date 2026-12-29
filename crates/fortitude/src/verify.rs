@@ -3,21 +3,26 @@
 use crate::{
     DEFAULT_FORTSCAN_URL, MARANAIA_CHAIN_ID,
     address::FortAddress,
-    compiler::{ForcSettings, collect_import_closure, compile_forlica_file},
+    compiler::{
+        ForcSettings, build_project_include_dirs, collect_import_closure, compile_forlica_file,
+        is_allowed_import_extension, validate_contract_name, validate_storage_mode,
+    },
     fortscan_network_slug,
     rpc::FortitudeRpcClient,
 };
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use eyre::{Context, Result, bail};
-use reqwest::Client;
+use reqwest::{Client, redirect::Policy as RedirectPolicy};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     fs,
+    net::IpAddr,
     path::{Path, PathBuf},
     time::Duration,
 };
+use url::Url;
 
 /// Parameters for submitting a Fortitude contract verification bundle to Fortscan.
 #[derive(Debug, Clone)]
@@ -32,6 +37,8 @@ pub struct FortscanVerifyRequest {
     pub api_key: Option<String>,
     pub storage: String,
     pub compiler: Option<String>,
+    pub compiler_sha256: Option<String>,
+    pub include_paths: Vec<PathBuf>,
     pub init_args_hex: Option<String>,
     pub deploy_height: Option<u64>,
     pub deploy_tx: Option<String>,
@@ -50,15 +57,58 @@ pub struct FortscanVerifyResponse {
     pub response: Value,
 }
 
+/// Validates that `fortscan_url` uses HTTPS for all non-loopback hosts so Bearer API keys are
+/// never transmitted over plaintext HTTP (`FOUNDRY-010`).
+pub fn validate_fortscan_url(raw_url: &str) -> Result<Url> {
+    let trimmed = raw_url.trim().trim_end_matches('/');
+    let url = Url::parse(trimmed)
+        .wrap_err_with(|| format!("invalid Fortscan URL `{trimmed}`"))?;
+    match url.scheme() {
+        "https" => Ok(url),
+        "http" => {
+            let is_loopback = match url.host_str() {
+                Some("localhost") => true,
+                Some(host) => host
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .parse::<IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback()),
+                None => false,
+            };
+            if is_loopback {
+                Ok(url)
+            } else {
+                bail!(
+                    "refusing to send Fortscan Bearer API key over plaintext `http://` to \
+                     non-loopback host `{}`: use `https://`",
+                    url.host_str().unwrap_or("<unknown>")
+                )
+            }
+        }
+        other => bail!("unsupported Fortscan URL scheme `{other}`: expected `https`"),
+    }
+}
+
 /// Independently compiles the Forlica source with pinned `forc`, compares the reproduced WASM
 /// `code_hash` against the live on-chain commitment (unless `skip_onchain_check`), and submits
 /// the complete reproducible source bundle to Fortscan (`POST /api/v1/verify`).
 pub async fn verify_contract_on_fortscan(
     req: FortscanVerifyRequest,
 ) -> Result<FortscanVerifyResponse> {
-    let addr = FortAddress::parse_flexible(&req.address)?;
+    let addr = FortAddress::parse_contract_address(&req.address)?;
     let canonical_addr = addr.to_bech32m();
 
+    // Validate Fortscan URL (HTTPS required for non-loopback) & storage/contract upfront before compiling.
+    let fortscan_raw = req.fortscan_url.as_deref().unwrap_or(DEFAULT_FORTSCAN_URL);
+    let fortscan_url = validate_fortscan_url(fortscan_raw)?;
+    let storage = validate_storage_mode(&req.storage)?;
+    if let Some(ref cn) = req.contract_name {
+        validate_contract_name(cn)?;
+    }
+
+    // Strict containment check on entry source file before any reads or compilation.
+    let canon_root = fs::canonicalize(&req.project_root)
+        .wrap_err_with(|| format!("failed to canonicalize project root `{}`", req.project_root.display()))?;
     let source_abs = if req.source_path.is_absolute() {
         req.source_path.clone()
     } else {
@@ -67,13 +117,33 @@ pub async fn verify_contract_on_fortscan(
     if !source_abs.is_file() {
         bail!("Forlica source file not found: `{}`", source_abs.display());
     }
-    let source_rel = source_abs
-        .strip_prefix(&req.project_root)
+    let canon_source = fs::canonicalize(&source_abs)?;
+    if !canon_source.starts_with(&canon_root) {
+        bail!(
+            "source file `{}` resolves outside project root `{}`",
+            req.source_path.display(),
+            canon_root.display()
+        );
+    }
+    if !is_allowed_import_extension(&canon_source) {
+        bail!(
+            "source file `{}` must have a `.for` or `.sol` extension",
+            canon_source.display()
+        );
+    }
+    let source_rel = canon_source
+        .strip_prefix(&canon_root)
         .unwrap_or(&req.source_path)
         .to_path_buf();
 
+    // Verify complete import closure BEFORE compiling or reading for upload (blocks exfiltration!).
+    let include_dirs = build_project_include_dirs(&req.project_root, &req.include_paths)?;
+    let closure = collect_import_closure(&canon_source, &req.project_root, &include_dirs)?;
+
     let mut settings = ForcSettings {
-        storage: req.storage.clone(),
+        storage: storage.to_string(),
+        compiler_sha256: req.compiler_sha256.clone(),
+        include_paths: req.include_paths.clone(),
         ..ForcSettings::default()
     };
     if let Some(ref c) = req.compiler {
@@ -82,7 +152,7 @@ pub async fn verify_contract_on_fortscan(
 
     let compiled_list = compile_forlica_file(
         &req.project_root,
-        &source_abs,
+        &canon_source,
         &source_rel,
         &settings,
         req.contract_name.as_deref(),
@@ -128,26 +198,26 @@ pub async fn verify_contract_on_fortscan(
         }
     }
 
-    // Build reproducible source file map.
-    let closure = collect_import_closure(
-        &source_abs,
-        &req.project_root,
-        &[req.project_root.join("src"), req.project_root.join("lib")],
-    )?;
-    let canon_root = fs::canonicalize(&req.project_root).unwrap_or_else(|_| req.project_root.clone());
+    // Build reproducible source file map strictly from validated project-contained closure.
     let mut files_map: BTreeMap<String, String> = BTreeMap::new();
     for file in &closure {
-        let rel = file
+        let canon = fs::canonicalize(file)?;
+        if !canon.starts_with(&canon_root) || !is_allowed_import_extension(&canon) {
+            bail!(
+                "refusing to upload out-of-project or non-source file `{}` to Fortscan",
+                canon.display()
+            );
+        }
+        let rel = canon
             .strip_prefix(&canon_root)
-            .or_else(|_| file.strip_prefix(&req.project_root))
-            .unwrap_or(file)
+            .map_err(|_| eyre::eyre!("file `{}` escapes project root", canon.display()))?
             .to_string_lossy()
             .replace('\\', "/");
-        files_map.insert(rel, fs::read_to_string(file)?);
+        files_map.insert(rel, fs::read_to_string(&canon)?);
     }
     let entry_file = source_rel.to_string_lossy().replace('\\', "/");
     if !files_map.contains_key(&entry_file) {
-        files_map.insert(entry_file.clone(), fs::read_to_string(&source_abs)?);
+        files_map.insert(entry_file.clone(), fs::read_to_string(&canon_source)?);
     }
 
     let api_key = req
@@ -161,16 +231,11 @@ pub async fn verify_contract_on_fortscan(
             )
         })?;
 
-    let fortscan_url = req
-        .fortscan_url
-        .as_deref()
-        .unwrap_or(DEFAULT_FORTSCAN_URL)
-        .trim_end_matches('/');
-
     let mut payload = json!({
         "chainId": chain_id,
         "address": canonical_addr,
         "forcVersion": format!("v{}", compiled.compiler_version.trim_start_matches('v')),
+        "forcSha256": compiled.compiler_sha256,
         "storageTarget": compiled.storage,
         "entryFile": entry_file,
         "files": files_map,
@@ -199,8 +264,13 @@ pub async fn verify_contract_on_fortscan(
         payload["deployTx"] = json!(dtx.trim_start_matches("0x"));
     }
 
-    let verify_url = format!("{fortscan_url}/api/v1/verify");
-    let http = Client::builder().timeout(Duration::from_secs(60)).build()?;
+    let base_str = fortscan_url.as_str().trim_end_matches('/');
+    let verify_url = format!("{base_str}/api/v1/verify");
+    // Disable redirects so Bearer auth is never forwarded to a third-party host.
+    let http = Client::builder()
+        .timeout(Duration::from_secs(60))
+        .redirect(RedirectPolicy::none())
+        .build()?;
     let resp = http
         .post(&verify_url)
         .bearer_auth(&api_key)
@@ -209,6 +279,9 @@ pub async fn verify_contract_on_fortscan(
         .await
         .wrap_err_with(|| format!("failed to POST {verify_url}"))?;
     let status = resp.status();
+    if status.is_redirection() {
+        bail!("Fortscan verification refused HTTP redirect ({status}) to protect Bearer credentials");
+    }
     let val: Value = resp.json().await.wrap_err("invalid JSON from Fortscan /api/v1/verify")?;
     if !status.is_success() || val.get("verified").and_then(|v| v.as_bool()) != Some(true) {
         bail!(
@@ -218,7 +291,7 @@ pub async fn verify_contract_on_fortscan(
     }
 
     let slug = fortscan_network_slug(chain_id);
-    let explorer_url = format!("{fortscan_url}/{slug}/contract/{canonical_addr}#code");
+    let explorer_url = format!("{base_str}/{slug}/contract/{canonical_addr}#code");
     Ok(FortscanVerifyResponse {
         verified: true,
         address: canonical_addr,
@@ -256,4 +329,20 @@ fn normalize_layout_for_fortscan(parsed: &Value) -> Value {
 /// Checks whether a target path looks like a Forlica `.for` contract source.
 pub fn is_forlica_target(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("for"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn foundry_010_rejects_plaintext_http_for_non_loopback_fortscan() {
+        assert!(validate_fortscan_url("https://fortscan.grexie.com").is_ok());
+        assert!(validate_fortscan_url("http://127.0.0.1:8080").is_ok());
+        assert!(validate_fortscan_url("http://localhost:8080").is_ok());
+        assert!(validate_fortscan_url("http://[::1]:8080").is_ok());
+        assert!(validate_fortscan_url("http://evil.example").is_err());
+        assert!(validate_fortscan_url("http://fortscan.grexie.com").is_err());
+        assert!(validate_fortscan_url("ftp://fortscan.grexie.com").is_err());
+    }
 }

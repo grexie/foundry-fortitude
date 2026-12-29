@@ -20,6 +20,7 @@ target = "wasm32-wasip2"
 storage = "slots"
 
 [rpc_endpoints]
+mainnet = "https://rpc.mainnet.fortitude.grexie.com"
 maranaia = "https://rpc.testnet-maranaia.fortitude.grexie.com"
 local = "http://127.0.0.1:8545"
 "#;
@@ -27,8 +28,9 @@ local = "http://127.0.0.1:8545"
 pub const FORT_STD_TEST_FOR: &str = r#"// SPDX-License-Identifier: MIT OR Apache-2.0
 pragma forlica ^0.8.4;
 
-/// Fortitude Foundry Cheatcode VM interface intercepted at `FORT_VM_ADDRESS`
-/// (`0x0000000000000000000000007109709ecfa91a80626ff3989d68f67f5b1dd12d`).
+/// Fortitude Foundry Cheatcode VM interface intercepted at the canonical 32-byte
+/// Fortitude-native `FORT_VM_ADDRESS` (`SHA3-256("fort:foundry:vm:v1:")` =
+/// `0x0b5579d431c734a07adc70517876916bdfdf36ed1b1fd48c09514f4e41dc24a8`).
 interface IVm {
     /// Credits `amount` of shielded FORT to `account` in the local test VM.
     function dealShielded(tag32 account, uint256 amount) external;
@@ -36,10 +38,27 @@ interface IVm {
     /// Returns the test VM shielded FORT balance of `account`.
     function shieldedBalance(tag32 account) external view returns (uint256);
 
-    /// Overrides `msg.sender` (`caller-tag`) for the next external call.
+    /// Contract-scoped wallet prank for the next external call: derives a distinct
+    /// KoalaBear Poseidon2 `caller-tag` bound to the target contract address from `seed`.
+    function prankWallet(bytes32 seed) external;
+
+    /// Persistently impersonates wallet `seed` across contracts, deriving a unique
+    /// contract-scoped `caller-tag` per target contract until `stopPrankWallet()`.
+    function startPrankWallet(bytes32 seed) external;
+
+    /// Clears persistent contract-scoped wallet prank.
+    function stopPrankWallet() external;
+
+    /// Derives the deterministic contract-scoped `tag32` for wallet `seed` on `targetContract`.
+    function deriveCallerTag(bytes32 seed, tag32 targetContract) external view returns (tag32);
+
+    /// Low-level single-call override of `msg.sender` (`caller-tag`).
+    /// For multi-contract flows, prefer `prankWallet` / `startPrankWallet` so each contract
+    /// observes its own contract-scoped pseudonym.
     function prankCallerTag(tag32 tag) external;
 
-    /// Persistently overrides `msg.sender` (`caller-tag`) until `stopPrankCallerTag()`.
+    /// Persistent low-level `caller-tag` override scoped to a single target contract.
+    /// Reusing the same raw tag across different contracts errors; use `startPrankWallet`.
     function startPrankCallerTag(tag32 tag) external;
 
     /// Clears persistent `caller-tag` override.
@@ -96,7 +115,8 @@ interface IVm {
 
 /// Base contract for Forlica Foundry tests (`forge test --network fortitude`).
 abstract contract FortTest {
-    tag32 internal constant VM_ADDRESS = tag32(0x0000000000000000000000007109709ecfa91a80626ff3989d68f67f5b1dd12d);
+    /// Canonical 32-byte Fortitude-native cheatcode address: `SHA3-256("fort:foundry:vm:v1:")`.
+    tag32 internal constant VM_ADDRESS = tag32(0x0b5579d431c734a07adc70517876916bdfdf36ed1b1fd48c09514f4e41dc24a8);
     IVm internal vm;
 
     constructor() {
@@ -172,10 +192,12 @@ interface ICounter {
 
 contract CounterTest is FortTest {
     ICounter internal counter;
+    tag32 internal counterAddr;
 
     function setUp() external {
         bytes memory initArgs = abi.encodePacked(uint256(41));
         tag32 deployed = vm.deployArtifact("Counter", initArgs);
+        counterAddr = deployed;
         counter = ICounter(deployed);
     }
 
@@ -190,6 +212,15 @@ contract CounterTest is FortTest {
         counter.setNumber(99);
         assertEq(counter.getNumber(), 99);
         assertEqTag(counter.lastCaller(), alice);
+    }
+
+    function testPrankWalletContractScoped() external {
+        bytes32 aliceSeed = bytes32(0x4242424242424242424242424242424242424242424242424242424242424242);
+        tag32 expectedTag = vm.deriveCallerTag(aliceSeed, counterAddr);
+        vm.prankWallet(aliceSeed);
+        counter.setNumber(77);
+        assertEq(counter.getNumber(), 77);
+        assertEqTag(counter.lastCaller(), expectedTag);
     }
 
     function testFortitudeCheatcodes() external {
@@ -246,14 +277,16 @@ forge test --network fortitude
 # Format .for files
 forge fmt
 
-# Start a local Fortitude devnet
+# Start a local Fortitude simulation devnet (exposes `"simulation": true` in `/status`)
 anvil --network fortitude
 
 # Deploy to Maranaia Testnet (Chain 4314)
+# Pass `--leaf-index <N>` (or omit to auto-discover via `fort scan`)
 forge create src/Counter.for:Counter \
   --network fortitude \
   --rpc-url maranaia \
   --wallet deployer \
+  --fortitude.storage slots \
   --broadcast \
   --constructor-args 42
 

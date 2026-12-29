@@ -151,6 +151,7 @@ struct AdapterClient<'a> {
     adapter: &'a ExternalCompiler,
     selected_paths: &'a [PathBuf],
     command: PathBuf,
+    trusted_builtin: bool,
 }
 
 impl<'a> AdapterClient<'a> {
@@ -161,24 +162,27 @@ impl<'a> AdapterClient<'a> {
     ) -> Result<Self> {
         validate_id("adapter", &adapter.id)?;
         ensure!(!adapter.roots.is_empty(), "external compiler `{}` has no roots", adapter.id);
-        let command = resolve_adapter_command(&config.root, &adapter.command).wrap_err_with(|| {
-            format!("failed to resolve external compiler adapter `{}`", adapter.id)
-        })?;
+        let (command, trusted_builtin) =
+            resolve_adapter_command(&config.root, &adapter.command, &adapter.args).wrap_err_with(
+                || format!("failed to resolve external compiler adapter `{}`", adapter.id),
+            )?;
         Ok(Self {
             config,
             cache_root: config.cache_path.join(EXTERNAL_CACHE_DIR).join(&adapter.id),
             adapter,
             selected_paths,
             command,
+            trusted_builtin,
         })
     }
 
     fn compile(&self, output: &mut ExternalCompilation<'_>) -> Result<()> {
+        let forward_env = self.is_wasm_target() && self.trusted_builtin;
         let mut process = AdapterProcess::spawn(
             &self.config.root,
             &self.command,
             &self.adapter.args,
-            self.is_wasm_target(),
+            forward_env,
         )
         .wrap_err_with(|| format!("failed to start external compiler `{}`", self.adapter.id))?;
         let result = self.compile_units(output, &mut process);
@@ -321,7 +325,7 @@ impl<'a> AdapterClient<'a> {
         let mut inputs = unit
             .inputs
             .iter()
-            .map(|path| resolve_file(&self.config.root, path))
+            .map(|path| resolve_input_file(&self.config.root, path))
             .collect::<Result<Vec<_>>>()?;
         inputs.sort();
         inputs.dedup();
@@ -357,7 +361,7 @@ impl<'a> AdapterClient<'a> {
                 "external compiler contract name must contain only ASCII letters, digits, or underscores: {name}"
             );
             let source = validate_relative_path("source unit", &artifact.source)?.to_path_buf();
-            let source_path = resolve_file(&self.config.root, &source)?;
+            let source_path = resolve_input_file(&self.config.root, &source)?;
             ensure!(
                 output
                     .artifacts
@@ -910,32 +914,173 @@ fn normalize_root_path(path: &Path) -> Result<&Path> {
     if path == Path::new(".") { Ok(Path::new("")) } else { validate_relative_path("root", path) }
 }
 
-fn resolve_adapter_command(root: &Path, command: &Path) -> Result<PathBuf> {
-    if let Ok(found) = resolve_file(root, command) {
-        return Ok(found);
+const TRUST_EXTERNAL_COMPILERS_ENV: &str = "FOUNDRY_TRUST_EXTERNAL_COMPILERS";
+
+fn trust_external_compilers_enabled() -> bool {
+    std::env::var(TRUST_EXTERNAL_COMPILERS_ENV)
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+fn is_trusted_builtin_adapter_name(name: &OsStr) -> bool {
+    let s = name.to_string_lossy();
+    s == "forlica-foundry-adapter" || s == "forlica-foundry-adapter.exe"
+}
+
+fn is_trusted_builtin_adapter_path(path: &Path) -> bool {
+    path.file_name().is_some_and(is_trusted_builtin_adapter_name)
+}
+
+fn trusted_adapter_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        dirs.push(dir.to_path_buf());
     }
-    #[cfg(feature = "fortitude")]
+    dirs.push(PathBuf::from("/usr/local/bin"));
+    dirs.push(PathBuf::from("/opt/homebrew/bin"));
+    dirs.push(PathBuf::from("/usr/bin"));
+    if let Some(home) = std::env::var_os("HOME") {
+        let h = PathBuf::from(home);
+        dirs.push(h.join(".fortitude/bin"));
+        dirs.push(h.join(".foundry/bin"));
+        dirs.push(h.join(".cargo/bin"));
+    }
+    dirs.into_iter().filter_map(|d| canonicalize_path(&d).ok()).collect()
+}
+
+fn is_in_trusted_adapter_dir(canon_bin: &Path) -> bool {
+    let Some(parent) = canon_bin.parent() else {
+        return false;
+    };
+    trusted_adapter_dirs().iter().any(|trusted| parent == trusted.as_path())
+}
+
+fn resolve_trusted_builtin_adapter(root: &Path, command: &Path) -> Result<PathBuf> {
+    let canon_root = canonicalize_path(root)
+        .wrap_err_with(|| format!("failed to canonicalize project root {}", root.display()))?;
+    let check_not_in_root = |p: PathBuf| -> Result<PathBuf> {
+        let canon = canonicalize_path(&p)
+            .wrap_err_with(|| format!("failed to canonicalize {}", p.display()))?;
+        ensure!(canon.is_file(), "external compiler adapter is not a file: {}", canon.display());
+        ensure!(
+            is_trusted_builtin_adapter_path(&canon),
+            "refusing to execute canonical external compiler adapter `{}` not named `forlica-foundry-adapter`",
+            canon.display()
+        );
+        ensure!(
+            !canon.starts_with(&canon_root),
+            "refusing to execute project-local external compiler adapter `{}` inside `{}`",
+            canon.display(),
+            canon_root.display()
+        );
+        Ok(canon)
+    };
+
+    // Absolute path to the built-in adapter: ONLY trusted without opt-in when its canonical
+    // parent directory is `current_exe().parent()` or an explicit trusted toolchain install dir
+    // (rejects `/tmp/forlica-foundry-adapter` and arbitrary writable paths!).
+    if command.is_absolute() && is_trusted_builtin_adapter_path(command) {
+        let canon = check_not_in_root(command.to_path_buf())?;
+        ensure!(
+            is_in_trusted_adapter_dir(&canon),
+            "refusing to execute absolute external compiler adapter `{}` outside trusted \
+             toolchain install directories (`current_exe` dir, `/usr/local/bin`, \
+             `/opt/homebrew/bin`, `/usr/bin`, `~/.fortitude/bin`, `~/.foundry/bin`, `~/.cargo/bin`)",
+            canon.display()
+        );
+        return Ok(canon);
+    }
+
+    // Bare name (`forlica-foundry-adapter`): search current_exe sibling, PATH (excluding root &
+    // relative entries), and well-known toolchain install dirs — never inside `root`.
     if command.components().count() == 1
-        && matches!(command.components().next(), Some(Component::Normal(_)))
+        && matches!(command.components().next(), Some(Component::Normal(name)) if is_trusted_builtin_adapter_name(name))
     {
         if let Ok(exe) = std::env::current_exe()
             && let Some(dir) = exe.parent()
         {
             let sibling = dir.join(command);
-            if sibling.is_file() {
-                return resolve_file(root, &sibling);
+            if sibling.is_file()
+                && let Ok(safe) = check_not_in_root(sibling)
+            {
+                return Ok(safe);
             }
         }
         if let Some(path_var) = std::env::var_os("PATH") {
             for dir in std::env::split_paths(&path_var) {
+                if dir.as_os_str().is_empty() || !dir.is_absolute() {
+                    continue;
+                }
                 let cand = dir.join(command);
-                if cand.is_file() {
-                    return resolve_file(root, &cand);
+                if cand.is_file()
+                    && let Ok(safe) = check_not_in_root(cand)
+                {
+                    return Ok(safe);
                 }
             }
         }
+        for dir in trusted_adapter_dirs() {
+            let cand = dir.join(command);
+            if cand.is_file()
+                && let Ok(safe) = check_not_in_root(cand)
+            {
+                return Ok(safe);
+            }
+        }
+        bail!(
+            "could not locate trusted adapter `{}` outside project root (install `forlica-foundry-adapter` on PATH)",
+            command.display()
+        );
     }
-    resolve_file(root, command)
+
+    bail!("`{}` is not a trusted built-in adapter", command.display())
+}
+
+fn resolve_adapter_command(root: &Path, command: &Path, args: &[String]) -> Result<(PathBuf, bool)> {
+    let is_builtin_bare = command.components().count() == 1
+        && matches!(command.components().next(), Some(Component::Normal(name)) if is_trusted_builtin_adapter_name(name));
+    let is_builtin_abs = command.is_absolute() && is_trusted_builtin_adapter_path(command);
+
+    if (is_builtin_bare || is_builtin_abs) && args.is_empty() {
+        match resolve_trusted_builtin_adapter(root, command) {
+            Ok(resolved) => return Ok((resolved, true)),
+            Err(err) if !trust_external_compilers_enabled() => return Err(err),
+            Err(_) => {}
+        }
+    }
+
+    if !trust_external_compilers_enabled() {
+        bail!(
+            "refusing to execute untrusted external compiler adapter `{}` (args: {:?}): \
+             only the built-in `forlica-foundry-adapter` binary in a trusted toolchain directory \
+             outside the project root is permitted by default to prevent arbitrary command \
+             execution from untrusted `foundry.toml` files. Set `{TRUST_EXTERNAL_COMPILERS_ENV}=1` \
+             only if you explicitly trust this repository",
+            command.display(),
+            args
+        );
+    }
+
+    Ok((resolve_file(root, command)?, false))
+}
+
+fn resolve_input_file(root: &Path, path: &Path) -> Result<PathBuf> {
+    validate_relative_path("input", path)?;
+    let canon_root = canonicalize_path(root)
+        .wrap_err_with(|| format!("failed to canonicalize project root {}", root.display()))?;
+    let joined = root.join(path);
+    let canon = canonicalize_path(&joined)
+        .wrap_err_with(|| format!("failed to canonicalize {}", joined.display()))?;
+    ensure!(
+        canon.starts_with(&canon_root),
+        "external compiler input `{}` resolves outside project root `{}`",
+        path.display(),
+        canon_root.display()
+    );
+    ensure!(canon.is_file(), "external compiler input is not a file: {}", canon.display());
+    Ok(canon)
 }
 
 fn resolve_file(root: &Path, path: &Path) -> Result<PathBuf> {
@@ -1016,5 +1161,78 @@ mod tests {
                 "external artifact Token must provide fully linked bytecode"
             );
         }
+    }
+
+    #[test]
+    fn rejects_untrusted_and_project_local_external_compilers_by_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let evil = dir.path().join("evil_adapter");
+        fs::write(&evil, "#!/bin/sh\nexit 0\n").unwrap();
+        let fake_builtin = dir.path().join("forlica-foundry-adapter");
+        fs::write(&fake_builtin, "#!/bin/sh\nexit 0\n").unwrap();
+
+        // Arbitrary project-relative binary, /bin/sh, non-empty args, and project-local
+        // `forlica-foundry-adapter` must all be rejected by default.
+        assert!(resolve_adapter_command(dir.path(), Path::new("./evil_adapter"), &[]).is_err());
+        assert!(resolve_adapter_command(dir.path(), Path::new("/bin/sh"), &["-c".into(), "id".into()]).is_err());
+        assert!(resolve_adapter_command(dir.path(), &fake_builtin, &[]).is_err());
+        assert!(
+            resolve_adapter_command(
+                dir.path(),
+                Path::new("forlica-foundry-adapter"),
+                &["--evil".into()]
+            )
+            .is_err()
+        );
+
+        // Defect #2 regression: an attacker-dropped absolute binary named `forlica-foundry-adapter`
+        // outside the project root (e.g. in `/tmp/...`) MUST be rejected without opt-in!
+        let outside = tempfile::tempdir().unwrap();
+        let tmp_adapter = outside.path().join("forlica-foundry-adapter");
+        fs::write(&tmp_adapter, "#!/bin/sh\nexit 0\n").unwrap();
+        assert!(
+            resolve_adapter_command(dir.path(), &tmp_adapter, &[]).is_err(),
+            "arbitrary absolute path named forlica-foundry-adapter outside trusted dirs must be rejected"
+        );
+
+        // Re-Audit Pass 2 regression: a symlink named `forlica-foundry-adapter` pointing to a
+        // system binary inside a trusted directory (e.g. `/usr/bin/true`) MUST be rejected
+        // because canonical target filename is not `forlica-foundry-adapter`!
+        #[cfg(unix)]
+        {
+            let target_bin = ["/usr/bin/true", "/bin/echo", "/usr/bin/env"]
+                .into_iter()
+                .map(Path::new)
+                .find(|p| p.is_file())
+                .expect("standard unix binary exists");
+            let sym_adapter = outside.path().join("sym_dir");
+            fs::create_dir_all(&sym_adapter).unwrap();
+            let sym_link = sym_adapter.join("forlica-foundry-adapter");
+            symlink(target_bin, &sym_link).unwrap();
+            let err = resolve_adapter_command(dir.path(), &sym_link, &[])
+                .expect_err("symlink pointing to non-adapter binary in /usr/bin must be rejected");
+            assert!(
+                err.to_string().contains("not named `forlica-foundry-adapter`"),
+                "expected canonical filename rejection, got: {err}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_input_file_enforces_project_root_containment() {
+        let outer = tempfile::tempdir().unwrap();
+        let project = outer.path().join("project");
+        fs::create_dir_all(project.join("src")).unwrap();
+        let inside = project.join("src/App.for");
+        fs::write(&inside, "contract App {}").unwrap();
+        let secret = outer.path().join("secret.txt");
+        fs::write(&secret, "TOP_SECRET").unwrap();
+        symlink(&secret, project.join("src/escape.for")).unwrap();
+
+        assert!(resolve_input_file(&project, Path::new("src/App.for")).is_ok());
+        assert!(resolve_input_file(&project, &secret).is_err());
+        assert!(resolve_input_file(&project, Path::new("../secret.txt")).is_err());
+        assert!(resolve_input_file(&project, Path::new("src/escape.for")).is_err());
     }
 }

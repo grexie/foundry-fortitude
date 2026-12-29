@@ -1203,24 +1203,26 @@ pub struct TestArgs {
 impl TestArgs {
     #[cfg(feature = "fortitude")]
     async fn run_fortitude(&self, config: &Config) -> Result<TestOutcome> {
-        let mut settings = foundry_fortitude::compiler::ForcSettings::default();
-        if let Some(ext) = config.external_compilers.iter().find(|c| {
+        let settings = if let Some(ext) = config.external_compilers.iter().find(|c| {
             c.id == "forlica"
                 || c.settings
                     .get("compiler")
                     .and_then(|v| v.as_str())
-                    .is_some_and(|s| s.contains("forc"))
+                    .is_some_and(|s| s == "forc")
         }) {
-            if let Some(c) = ext.settings.get("compiler").and_then(|v| v.as_str()) {
-                settings.compiler = c.to_string();
-            }
-            if let Some(s) = ext.settings.get("storage").and_then(|v| v.as_str()) {
-                settings.storage = s.to_string();
-            }
-            if let Some(t) = ext.settings.get("target").and_then(|v| v.as_str()) {
-                settings.target = t.to_string();
-            }
-        }
+            foundry_fortitude::compiler::ForcSettings::from_external_settings_map(&ext.settings)?
+        } else {
+            foundry_fortitude::compiler::ForcSettings::default()
+        };
+        let fuzz_runs = self
+            .fuzz_runs
+            .unwrap_or(config.fuzz.runs as u64)
+            .min(u32::MAX as u64) as u32;
+        let fuzz_seed = self
+            .fuzz_seed
+            .or(config.fuzz.seed)
+            .map(|s| s.as_limbs()[0])
+            .unwrap_or_else(|| foundry_fortitude::runner::FortTestConfig::default().fuzz_seed);
         let summary = foundry_fortitude::runner::run_forlica_tests(
             foundry_fortitude::runner::FortTestConfig {
                 project_root: config.root.clone(),
@@ -1235,7 +1237,8 @@ impl TestArgs {
                     .path_pattern
                     .as_ref()
                     .map(|g| g.to_string()),
-                fuzz_runs: self.fuzz_runs.unwrap_or(64).min(u32::MAX as u64) as u32,
+                fuzz_runs,
+                fuzz_seed,
                 json: shell::is_json(),
                 settings,
                 ..Default::default()

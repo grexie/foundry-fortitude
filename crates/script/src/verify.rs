@@ -258,7 +258,7 @@ impl VerifyBundle {
             #[cfg(feature = "fortitude")]
             network: None,
             #[cfg(feature = "fortitude")]
-            fortitude_storage: "slots".to_string(),
+            fortitude_storage: None,
         };
 
         Some(verify)
@@ -407,7 +407,7 @@ async fn external_job(
         #[cfg(feature = "fortitude")]
         network: None,
         #[cfg(feature = "fortitude")]
-        fortitude_storage: "slots".to_string(),
+        fortitude_storage: None,
     };
     Ok(VerificationJob::External(args, Box::new(context)))
 }

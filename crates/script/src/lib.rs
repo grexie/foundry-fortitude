@@ -546,6 +546,14 @@ impl ScriptArgs {
     async fn execute_script(self) -> Result<()> {
         trace!(target: "script", "executing script command");
 
+        #[cfg(feature = "fortitude")]
+        if self.path.split(':').next().is_some_and(|p| p.ends_with(".for")) {
+            eyre::bail!(
+                "`forge script` EVM simulation is not yet supported for Fortitude WASI Preview 2 (`.for`); \
+                 use `forge create <path>:<contract> --network fortitude` and `forge test --network fortitude`"
+            );
+        }
+
         if self.tempo.sponsor_url.is_some() {
             eyre::bail!(
                 "--sponsor-url is not supported by forge script; use --tempo.sponsor with \

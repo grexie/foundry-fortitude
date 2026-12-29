@@ -515,10 +515,10 @@ pub struct VerifyArgs {
     #[arg(long, value_name = "NETWORK")]
     pub network: Option<foundry_evm_networks::NetworkVariant>,
 
-    /// Fortitude storage backend (`slots` or `kv`) used when compiling with `forc`.
+    /// Fortitude storage backend (`slots` or `legacy`; defaults to `foundry.toml` setting or `slots`).
     #[cfg(feature = "fortitude")]
-    #[arg(long = "fortitude.storage", value_name = "STORAGE", default_value = "slots")]
-    pub fortitude_storage: String,
+    #[arg(long = "fortitude.storage", value_name = "STORAGE")]
+    pub fortitude_storage: Option<String>,
 }
 
 pub fn parse_etherscan_license_type(value: &str) -> Result<String, String> {
@@ -700,6 +700,24 @@ impl VerifyArgs {
             .clone()
             .or_else(|| self.etherscan.key.clone())
             .or_else(|| std::env::var("FORTSCAN_API_KEY").ok());
+        foundry_fortitude::compiler::validate_contract_name(&contract.name)?;
+        let forc_settings = if let Some(ext) = config.external_compilers.iter().find(|c| {
+            c.id == "forlica"
+                || c.settings
+                    .get("compiler")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| s == "forc")
+        }) {
+            foundry_fortitude::compiler::ForcSettings::from_external_settings_map(&ext.settings)?
+        } else {
+            foundry_fortitude::compiler::ForcSettings::default()
+        };
+        let valid_storage = match self.fortitude_storage.as_deref() {
+            Some(cli_storage) => {
+                foundry_fortitude::compiler::validate_storage_mode(cli_storage)?.to_string()
+            }
+            None => forc_settings.storage.clone(),
+        };
         let resp = foundry_fortitude::verify::verify_contract_on_fortscan(
             foundry_fortitude::verify::FortscanVerifyRequest {
                 project_root: config.root.clone(),
@@ -710,8 +728,10 @@ impl VerifyArgs {
                 chain_id: self.etherscan.chain.map(|c| c.id()),
                 fortscan_url: self.verifier.verifier_url.clone(),
                 api_key,
-                storage: self.fortitude_storage,
-                compiler: self.use_solc,
+                storage: valid_storage,
+                compiler: self.use_solc.or(Some(forc_settings.compiler)),
+                compiler_sha256: forc_settings.compiler_sha256,
+                include_paths: forc_settings.include_paths,
                 init_args_hex: self.constructor_args,
                 deploy_height: None,
                 deploy_tx: self.creation_transaction_hash.map(|h| format!("{h:#x}")),

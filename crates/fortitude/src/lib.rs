@@ -16,12 +16,14 @@ pub mod address;
 pub mod anvil;
 pub mod cheatcodes;
 pub mod compiler;
+pub mod crypto;
 pub mod fmt;
 pub mod rpc;
 pub mod runner;
 pub mod template;
 pub mod verify;
 pub mod vm;
+pub mod zk;
 
 /// Maranaia Testnet chain ID.
 pub const MARANAIA_CHAIN_ID: u64 = 4314;
@@ -32,8 +34,8 @@ pub const MAINNET_CHAIN_ID: u64 = 4134;
 /// Default public Maranaia Testnet RPC URL.
 pub const MARANAIA_RPC_URL: &str = "https://rpc.testnet-maranaia.fortitude.grexie.com";
 
-/// Default Fortitude Mainnet RPC URL.
-pub const MAINNET_RPC_URL: &str = "https://rpc.fortitude.grexie.com";
+/// Default Fortitude Mainnet RPC URL (matches `libfortitude`).
+pub const MAINNET_RPC_URL: &str = "https://rpc.mainnet.fortitude.grexie.com";
 
 /// Default Fortscan explorer & verification API base URL.
 pub const DEFAULT_FORTSCAN_URL: &str = "https://fortscan.grexie.com";

@@ -1,33 +1,39 @@
-//! `forc` compiler wrapper, recursive import closure discovery, and Foundry external compiler
-//! adapter helpers.
+//! `forc` compiler wrapper, token-aware recursive import closure discovery, and Foundry external
+//! compiler adapter helpers.
 
 use crate::abi::ForcAbi;
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use eyre::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha3::{Digest, Sha3_256};
+use sha2::{Digest as Sha2Digest, Sha256};
+use sha3::Sha3_256;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     process::Command,
 };
 
 /// Build settings passed to `forc` (from `foundry.toml` or CLI).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ForcSettings {
-    /// Path or binary name of `forc`.
+    /// Bare binary name of `forc` (`"forc"`). Arbitrary or project-relative paths from
+    /// `foundry.toml` are rejected for security; set `FORTITUDE_FORC` in the environment to
+    /// override the compiler path explicitly.
     #[serde(default = "default_compiler")]
     pub compiler: String,
+    /// Optional expected lowercase SHA-256 hex digest pinning the `forc` binary.
+    #[serde(default, alias = "compilerSha256")]
+    pub compiler_sha256: Option<String>,
     /// Target architecture (`wasm32-wasip2`).
     #[serde(default = "default_target")]
     pub target: String,
-    /// Storage backend (`slots` or `kv`).
+    /// Storage backend (`slots` or `legacy`).
     #[serde(default = "default_storage")]
     pub storage: String,
-    /// Additional `-I` include directories.
-    #[serde(default)]
+    /// Additional `-I` include directories (must resolve within project root).
+    #[serde(default, alias = "includePaths")]
     pub include_paths: Vec<PathBuf>,
 }
 
@@ -47,11 +53,125 @@ impl Default for ForcSettings {
     fn default() -> Self {
         Self {
             compiler: default_compiler(),
+            compiler_sha256: None,
             target: default_target(),
             storage: default_storage(),
             include_paths: Vec::new(),
         }
     }
+}
+
+impl ForcSettings {
+    /// Builds [`ForcSettings`] from an external-compiler JSON settings table (as stored in
+    /// `foundry.toml`'s `[profile.*.external_compilers.settings]`), honoring `compiler`,
+    /// `compiler_sha256`/`compilerSha256`, `target`, `storage`, and `include_paths`/`includePaths`.
+    pub fn from_external_settings_map(
+        map: &serde_json::Map<String, Value>,
+    ) -> Result<Self> {
+        let mut settings = Self::default();
+        if let Some(c) = map.get("compiler").and_then(|v| v.as_str()) {
+            settings.compiler = c.to_string();
+        }
+        if let Some(sha) = map
+            .get("compiler_sha256")
+            .or_else(|| map.get("compilerSha256"))
+            .and_then(|v| v.as_str())
+        {
+            let trimmed = sha.trim();
+            if !trimmed.is_empty() {
+                settings.compiler_sha256 = Some(trimmed.to_string());
+            }
+        }
+        if let Some(t) = map.get("target").and_then(|v| v.as_str()) {
+            settings.target = validate_target(t)?.to_string();
+        }
+        if let Some(s) = map.get("storage").and_then(|v| v.as_str()) {
+            settings.storage = validate_storage_mode(s)?.to_string();
+        }
+        if let Some(arr) = map
+            .get("include_paths")
+            .or_else(|| map.get("includePaths"))
+            .and_then(|v| v.as_array())
+        {
+            for item in arr {
+                let s = item.as_str().ok_or_else(|| {
+                    eyre::eyre!("`include_paths` entries in `foundry.toml` must be strings")
+                })?;
+                if !s.trim().is_empty() {
+                    settings.include_paths.push(PathBuf::from(s));
+                }
+            }
+        }
+        Ok(settings)
+    }
+}
+
+/// Validates a Forlica/Solidity contract identifier (`^[A-Za-z_][A-Za-z0-9_]*$`, max 256 bytes)
+/// to prevent path traversal and CLI argument injection when constructing artifact paths and
+/// `--contract` arguments.
+pub fn validate_contract_name(name: &str) -> Result<()> {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > 256 {
+        bail!("invalid contract name `{name}`: must be 1..=256 ASCII identifier characters");
+    }
+    let first = bytes[0];
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        bail!(
+            "invalid contract name `{name}`: must match ^[A-Za-z_][A-Za-z0-9_]*$ \
+             (cannot start with `-`, `.`, or path characters)"
+        );
+    }
+    if !bytes.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'_') {
+        bail!("invalid contract name `{name}`: must match ^[A-Za-z_][A-Za-z0-9_]*$");
+    }
+    Ok(())
+}
+
+/// Validates the Forlica storage backend setting against `forc`'s exact supported modes
+/// (`"slots"` or `"legacy"`), preventing CLI argument injection.
+pub fn validate_storage_mode(storage: &str) -> Result<&'static str> {
+    match storage.trim() {
+        "slots" => Ok("slots"),
+        "legacy" => Ok("legacy"),
+        other => bail!(
+            "unsupported Fortitude storage backend `{other}`: expected `slots` or `legacy`"
+        ),
+    }
+}
+
+/// Validates the Forlica target string (`"wasm32-wasip2"`).
+pub fn validate_target(target: &str) -> Result<&'static str> {
+    match target.trim() {
+        "wasm32-wasip2" => Ok("wasm32-wasip2"),
+        other => bail!(
+            "unsupported Fortitude compiler target `{other}`: expected `wasm32-wasip2`"
+        ),
+    }
+}
+
+/// Computes lowercase hex SHA-256 of a file on disk.
+pub fn sha256_file(path: &Path) -> Result<String> {
+    let bytes = fs::read(path)
+        .wrap_err_with(|| format!("failed to read `{}` for SHA-256 digest", path.display()))?;
+    Ok(hex::encode(Sha256::digest(&bytes)))
+}
+
+/// Computes SHA-256 of `forc` and verifies it matches `expected_sha256` if pinned.
+pub fn verify_compiler_sha256(forc: &Path, expected_sha256: Option<&str>) -> Result<String> {
+    let actual = sha256_file(forc)?;
+    if let Some(exp) = expected_sha256.map(str::trim).filter(|s| !s.is_empty()) {
+        let clean = exp.strip_prefix("0x").or_else(|| exp.strip_prefix("0X")).unwrap_or(exp);
+        if clean.len() != 64 || !clean.chars().all(|c| c.is_ascii_hexdigit()) {
+            bail!("invalid `compiler_sha256` pin `{exp}`: expected 64 hex characters");
+        }
+        if !actual.eq_ignore_ascii_case(clean) {
+            bail!(
+                "forc binary SHA-256 pin mismatch for `{}`:\n  expected: {clean}\n  actual:   {actual}",
+                forc.display()
+            );
+        }
+    }
+    Ok(actual)
 }
 
 /// Complete compiled Fortitude contract artifact emitted by `forc`.
@@ -61,6 +181,8 @@ pub struct CompiledForlicaContract {
     pub source: PathBuf,
     pub contract_name: String,
     pub compiler_version: String,
+    #[serde(default)]
+    pub compiler_sha256: String,
     pub target: String,
     pub storage: String,
     pub source_hash: String,
@@ -85,6 +207,7 @@ impl CompiledForlicaContract {
             "compiler": {
                 "name": "forc",
                 "version": self.compiler_version,
+                "sha256": self.compiler_sha256,
             },
             "source": self.source.to_string_lossy(),
             "contract": self.contract_name,
@@ -102,27 +225,51 @@ impl CompiledForlicaContract {
     }
 }
 
-/// Resolves the `forc` executable even when spawned under `env_clear()` by Foundry's external
-/// compiler adapter protocol.
-pub fn resolve_forc_binary(project_root: &Path, configured: Option<&str>) -> Result<PathBuf> {
-    if let Some(cfg) = configured.map(str::trim).filter(|s| !s.is_empty()) {
-        let p = PathBuf::from(cfg);
-        if p.is_absolute() && p.is_file() {
-            return Ok(p);
-        }
-        let rel = project_root.join(&p);
-        if rel.is_file() {
-            return Ok(rel);
-        }
-        if let Some(found) = search_path_for_binary(cfg) {
-            return Ok(found);
-        }
+fn ensure_not_inside_project_root(candidate: &Path, project_root: &Path, label: &str) -> Result<PathBuf> {
+    let canon_bin = fs::canonicalize(candidate)
+        .wrap_err_with(|| format!("failed to canonicalize {label} binary `{}`", candidate.display()))?;
+    let canon_root = fs::canonicalize(project_root).wrap_err_with(|| {
+        format!("failed to canonicalize project root `{}`", project_root.display())
+    })?;
+    if canon_bin.starts_with(&canon_root) {
+        bail!(
+            "refusing to execute project-local {label} binary `{}` inside project root `{}`",
+            canon_bin.display(),
+            canon_root.display()
+        );
     }
+    Ok(canon_bin)
+}
+
+fn validate_configured_bare_binary(configured: Option<&str>, expected: &str) -> Result<()> {
+    let Some(raw) = configured.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    let expected_exe = format!("{expected}.exe");
+    if raw == expected || raw == expected_exe {
+        return Ok(());
+    }
+    bail!(
+        "refusing untrusted `foundry.toml` compiler setting `{raw}`: only `{expected}` is permitted \
+         in project configuration to prevent arbitrary OS command execution. To use a custom \
+         binary, set the `FORTITUDE_{}` environment variable instead",
+        expected.to_ascii_uppercase()
+    )
+}
+
+/// Resolves the `forc` executable safely without ever executing project-relative or arbitrary
+/// binaries configured in untrusted `foundry.toml` files.
+pub fn resolve_forc_binary(project_root: &Path, configured: Option<&str>) -> Result<PathBuf> {
+    validate_configured_bare_binary(configured, "forc")?;
 
     if let Ok(env_forc) = std::env::var("FORTITUDE_FORC") {
-        let p = PathBuf::from(env_forc);
-        if p.is_file() {
-            return Ok(p);
+        let trimmed = env_forc.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.is_file() {
+                return ensure_not_inside_project_root(&p, project_root, "forc");
+            }
+            bail!("`FORTITUDE_FORC` points to a non-existent file: `{}`", p.display());
         }
     }
 
@@ -131,84 +278,75 @@ pub fn resolve_forc_binary(project_root: &Path, configured: Option<&str>) -> Res
         && let Some(dir) = exe.parent()
     {
         let sibling = dir.join("forc");
-        if sibling.is_file() {
-            return Ok(sibling);
-        }
-        // Workspace sibling check (`.../foundry-fortitude/target/debug/bin` -> `.../fort/target/release/forc`).
-        for ancestor in dir.ancestors().take(5) {
-            let ws_rel = ancestor.join("fort/target/release/forc");
-            if ws_rel.is_file() {
-                return Ok(ws_rel);
-            }
+        if sibling.is_file()
+            && let Ok(safe) = ensure_not_inside_project_root(&sibling, project_root, "forc")
+        {
+            return Ok(safe);
         }
     }
 
-    if let Some(found) = search_path_for_binary("forc") {
+    if let Some(found) = search_path_for_binary("forc", project_root) {
         return Ok(found);
     }
 
-    // Well-known fallback locations when running under Foundry's `env_clear()`.
+    // Well-known system & user toolchain install locations (never project-relative or hardcoded source trees).
     let mut candidates: Vec<PathBuf> = vec![
         PathBuf::from("/usr/local/bin/forc"),
         PathBuf::from("/opt/homebrew/bin/forc"),
         PathBuf::from("/usr/bin/forc"),
     ];
-    if let Some(home) = std::env::var_os("HOME").or_else(|| {
-        // Under env_clear(), derive home from current_exe or project_root when under /Users/<user> or /home/<user>.
-        infer_home_dir(project_root)
-    }) {
+    if let Some(home) = std::env::var_os("HOME").or_else(|| infer_home_dir(project_root)) {
         let h = PathBuf::from(home);
         candidates.push(h.join(".fortitude/bin/forc"));
         candidates.push(h.join(".foundry/bin/forc"));
         candidates.push(h.join(".cargo/bin/forc"));
-        candidates.push(h.join("src/grexie/fort/target/release/forc"));
-        candidates.push(h.join("src/grexie/fort/target/debug/forc"));
     }
 
     for cand in candidates {
-        if cand.is_file() {
-            return Ok(cand);
+        if cand.is_file()
+            && let Ok(safe) = ensure_not_inside_project_root(&cand, project_root, "forc")
+        {
+            return Ok(safe);
         }
     }
 
     bail!(
-        "could not locate `forc` compiler binary. Install Fortitude v0.8.4+, place `forc` on PATH, \
-         or set `settings.compiler = \"/path/to/forc\"` in foundry.toml"
+        "could not locate `forc` compiler binary. Install Fortitude v0.8.7+, place `forc` on PATH, \
+         or set `FORTITUDE_FORC=/path/to/forc` in your environment"
     )
 }
 
-/// Resolves the `fort` CLI binary using the same strategy as [`resolve_forc_binary`].
+/// Resolves the `fort` CLI binary using the same strict non-project-local strategy as
+/// [`resolve_forc_binary`].
 pub fn resolve_fort_binary(project_root: &Path, configured: Option<&str>) -> Result<PathBuf> {
-    if let Some(cfg) = configured.map(str::trim).filter(|s| !s.is_empty()) {
-        let p = PathBuf::from(cfg);
-        if p.is_absolute() && p.is_file() {
-            return Ok(p);
-        }
-        let rel = project_root.join(&p);
-        if rel.is_file() {
-            return Ok(rel);
-        }
-        if let Some(found) = search_path_for_binary(cfg) {
-            return Ok(found);
-        }
-    }
+    validate_configured_bare_binary(configured, "fort")?;
+
     if let Ok(env_fort) = std::env::var("FORTITUDE_FORT") {
-        let p = PathBuf::from(env_fort);
-        if p.is_file() {
-            return Ok(p);
+        let trimmed = env_fort.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.is_file() {
+                return ensure_not_inside_project_root(&p, project_root, "fort");
+            }
+            bail!("`FORTITUDE_FORT` points to a non-existent file: `{}`", p.display());
         }
     }
+
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
         let sibling = dir.join("fort");
-        if sibling.is_file() {
-            return Ok(sibling);
+        if sibling.is_file()
+            && let Ok(safe) = ensure_not_inside_project_root(&sibling, project_root, "fort")
+        {
+            return Ok(safe);
         }
     }
-    if let Some(found) = search_path_for_binary("fort") {
+
+    if let Some(found) = search_path_for_binary("fort", project_root) {
         return Ok(found);
     }
+
     let mut candidates = vec![
         PathBuf::from("/usr/local/bin/fort"),
         PathBuf::from("/opt/homebrew/bin/fort"),
@@ -219,16 +357,18 @@ pub fn resolve_fort_binary(project_root: &Path, configured: Option<&str>) -> Res
         candidates.push(h.join(".fortitude/bin/fort"));
         candidates.push(h.join(".foundry/bin/fort"));
         candidates.push(h.join(".cargo/bin/fort"));
-        candidates.push(h.join("src/grexie/fort/target/release/fort"));
-        candidates.push(h.join("src/grexie/fort/target/debug/fort"));
     }
+
     for cand in candidates {
-        if cand.is_file() {
-            return Ok(cand);
+        if cand.is_file()
+            && let Ok(safe) = ensure_not_inside_project_root(&cand, project_root, "fort")
+        {
+            return Ok(safe);
         }
     }
+
     bail!(
-        "could not locate `fort` CLI binary. Install Fortitude v0.8.4+ or set `FORTITUDE_FORT=/path/to/fort`"
+        "could not locate `fort` CLI binary. Install Fortitude v0.8.7+ or set `FORTITUDE_FORT=/path/to/fort`"
     )
 }
 
@@ -262,18 +402,28 @@ fn infer_home_dir(path: &Path) -> Option<std::ffi::OsString> {
     None
 }
 
-fn search_path_for_binary(name: &str) -> Option<PathBuf> {
+fn search_path_for_binary(name: &str, project_root: &Path) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
+    let canon_root = fs::canonicalize(project_root).ok()?;
     for dir in std::env::split_paths(&path_var) {
+        if dir.as_os_str().is_empty() || !dir.is_absolute() {
+            continue;
+        }
         let candidate = dir.join(name);
-        if candidate.is_file() {
-            return Some(candidate);
+        if candidate.is_file()
+            && let Ok(canon) = fs::canonicalize(&candidate)
+        {
+            if canon.starts_with(&canon_root) {
+                continue;
+            }
+            return Some(canon);
         }
     }
     None
 }
 
-/// Queries `forc --version` and parses a SemVer version string (e.g. `"0.8.4"`).
+/// Queries `forc --version` and parses a strict SemVer version string (e.g. `"0.8.4"`).
+/// Fails closed if `forc --version` output does not contain a valid SemVer token.
 pub fn query_forc_version(forc: &Path) -> Result<String> {
     let out = Command::new(forc)
         .arg("--version")
@@ -287,16 +437,35 @@ pub fn query_forc_version(forc: &Path) -> Result<String> {
         );
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let ver = stdout
-        .split_whitespace()
-        .last()
-        .unwrap_or("0.8.4")
-        .trim_start_matches('v')
-        .to_string();
-    Ok(ver)
+    for tok in stdout.split_whitespace().rev() {
+        let cleaned = tok.trim_start_matches('v').trim_end_matches([',', ';', ')']);
+        if is_semver_like(cleaned) {
+            return Ok(cleaned.to_string());
+        }
+    }
+    bail!(
+        "`forc --version` returned unparseable version output: `{}`",
+        stdout.trim()
+    )
 }
 
-/// Discovers `.for` source files recursively under `root` (skipping hidden/out/cache/target dirs).
+fn is_semver_like(s: &str) -> bool {
+    let core = s.split(['-', '+']).next().unwrap_or("");
+    let mut parts = core.split('.');
+    let Some(major) = parts.next() else { return false };
+    let Some(minor) = parts.next() else { return false };
+    let Some(patch) = parts.next() else { return false };
+    parts.next().is_none()
+        && !major.is_empty()
+        && !minor.is_empty()
+        && !patch.is_empty()
+        && major.bytes().all(|b| b.is_ascii_digit())
+        && minor.bytes().all(|b| b.is_ascii_digit())
+        && patch.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Discovers `.for` source files recursively under `root` (skipping hidden/out/cache/target dirs,
+/// skipping symlinked directories, and guarding against directory cycles).
 pub fn discover_forlica_sources(root: &Path) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     if root.is_file() {
@@ -308,22 +477,41 @@ pub fn discover_forlica_sources(root: &Path) -> Result<Vec<PathBuf>> {
     if !root.is_dir() {
         return Ok(files);
     }
-    collect_for_recursive(root, &mut files)?;
+    let mut visited_dirs = BTreeSet::new();
+    collect_for_recursive(root, &mut visited_dirs, &mut files)?;
     files.sort();
     Ok(files)
 }
 
-fn collect_for_recursive(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+fn collect_for_recursive(
+    dir: &Path,
+    visited_dirs: &mut BTreeSet<PathBuf>,
+    out: &mut Vec<PathBuf>,
+) -> Result<()> {
+    let canon_dir = fs::canonicalize(dir)
+        .wrap_err_with(|| format!("failed to canonicalize directory `{}`", dir.display()))?;
+    if !visited_dirs.insert(canon_dir) {
+        return Ok(());
+    }
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        if name_str.starts_with('.') || matches!(name_str.as_ref(), "out" | "cache" | "target" | "node_modules") {
+        if name_str.starts_with('.')
+            || matches!(name_str.as_ref(), "out" | "cache" | "target" | "node_modules")
+        {
             continue;
         }
-        if path.is_dir() {
-            collect_for_recursive(&path, out)?;
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            // Skip symlinked directories to prevent cycles and project-root escapes.
+            if path.is_dir() {
+                continue;
+            }
+        }
+        if ft.is_dir() {
+            collect_for_recursive(&path, visited_dirs, out)?;
         } else if is_forlica_source(&path) {
             out.push(path);
         }
@@ -335,125 +523,459 @@ pub fn is_forlica_source(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("for"))
 }
 
-/// Extracts concrete `contract Foo` names (skipping `abstract contract`, `interface`, `library`).
-pub fn extract_concrete_contracts(source: &str) -> Vec<String> {
-    let mut names = Vec::new();
-    let stripped = strip_comments(source);
-    let mut tokens = stripped.split_whitespace().peekable();
-    let mut prev = String::new();
-    while let Some(tok) = tokens.next() {
-        if tok == "contract" && prev != "abstract" {
-            if let Some(next) = tokens.next() {
-                let name: String = next
-                    .chars()
-                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                    .collect();
-                if !name.is_empty() && !names.contains(&name) {
-                    names.push(name);
+pub fn is_allowed_import_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("for") || e.eq_ignore_ascii_case("sol"))
+}
+
+/// Tokenizes Forlica/Solidity source code into top-level tokens while skipping line/block comments
+/// and preserving string literals cleanly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Tok {
+    Ident(String),
+    StrLit(String),
+    LBrace,
+    RBrace,
+    Semi,
+    Star,
+    Comma,
+    Other,
+}
+
+fn lex_source_tokens(src: &str) -> Vec<Tok> {
+    let bytes = src.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        // Line comment
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Block comment
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        // String literal ("..." or '...') with backslash escapes
+        if b == b'"' || b == b'\'' {
+            let quote = b;
+            i += 1;
+            let mut s = String::new();
+            while i < bytes.len() && bytes[i] != quote {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    let esc = bytes[i + 1];
+                    match esc {
+                        b'n' => s.push('\n'),
+                        b'r' => s.push('\r'),
+                        b't' => s.push('\t'),
+                        b'\\' => s.push('\\'),
+                        b'"' => s.push('"'),
+                        b'\'' => s.push('\''),
+                        other => s.push(other as char),
+                    }
+                    i += 2;
+                } else {
+                    // Decode UTF-8 char boundary safely
+                    let ch = src[i..].chars().next().unwrap();
+                    s.push(ch);
+                    i += ch.len_utf8();
                 }
             }
+            if i < bytes.len() && bytes[i] == quote {
+                i += 1;
+            }
+            out.push(Tok::StrLit(s));
+            continue;
         }
-        prev = tok.to_string();
+        match b {
+            b'{' => {
+                out.push(Tok::LBrace);
+                i += 1;
+            }
+            b'}' => {
+                out.push(Tok::RBrace);
+                i += 1;
+            }
+            b';' => {
+                out.push(Tok::Semi);
+                i += 1;
+            }
+            b'*' => {
+                out.push(Tok::Star);
+                i += 1;
+            }
+            b',' => {
+                out.push(Tok::Comma);
+                i += 1;
+            }
+            _ if b.is_ascii_alphabetic() || b == b'_' || b == b'$' => {
+                let start = i;
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$')
+                {
+                    i += 1;
+                }
+                out.push(Tok::Ident(src[start..i].to_string()));
+            }
+            _ => {
+                out.push(Tok::Other);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Extracts concrete `contract Foo` names (skipping `abstract contract`, `interface`, `library`,
+/// comments, and string literals).
+pub fn extract_concrete_contracts(source: &str) -> Vec<String> {
+    let tokens = lex_source_tokens(source);
+    let mut names = Vec::new();
+    let mut brace_depth = 0usize;
+    let mut i = 0usize;
+    while i < tokens.len() {
+        match &tokens[i] {
+            Tok::LBrace => brace_depth += 1,
+            Tok::RBrace => brace_depth = brace_depth.saturating_sub(1),
+            Tok::Ident(kw) if brace_depth == 0 && kw == "contract" => {
+                let is_abstract = i > 0
+                    && matches!(&tokens[i - 1], Tok::Ident(prev) if prev == "abstract");
+                if !is_abstract
+                    && let Some(Tok::Ident(name)) = tokens.get(i + 1)
+                    && validate_contract_name(name).is_ok()
+                    && !names.contains(name)
+                {
+                    names.push(name.clone());
+                }
+            }
+            _ => {}
+        }
+        i += 1;
     }
     names
 }
 
+/// Token-aware parser for top-level Forlica/Solidity `import` directives matching `forc/src/parser.rs`.
+///
+/// Correctly handles:
+/// - Multiple imports on a single line (`import "A.for"; import "B.for";`)
+/// - Multiline imports (`import { Foo as F, Bar } from "./Types.for";`)
+/// - Wildcard imports (`import * as Lib from "./Lib";`)
+/// - Simple and aliased imports (`import "./Foo.for" as Foo;`)
+/// - Ignores `import` text inside string literals, comments, or nested contract/function bodies.
+pub fn parse_import_specifiers(source: &str) -> Vec<String> {
+    let tokens = lex_source_tokens(source);
+    let mut out = Vec::new();
+    let mut brace_depth = 0usize;
+    let mut i = 0usize;
+
+    while i < tokens.len() {
+        match &tokens[i] {
+            Tok::LBrace => {
+                brace_depth += 1;
+                i += 1;
+            }
+            Tok::RBrace => {
+                brace_depth = brace_depth.saturating_sub(1);
+                i += 1;
+            }
+            Tok::Ident(kw) if brace_depth == 0 && kw == "import" => {
+                i += 1;
+                match tokens.get(i) {
+                    // `import "path";` or `import "path" as Alias;`
+                    Some(Tok::StrLit(path)) => {
+                        out.push(path.clone());
+                        i += 1;
+                    }
+                    // `import { A, B as C } from "path";`
+                    Some(Tok::LBrace) => {
+                        i += 1;
+                        while i < tokens.len() && tokens[i] != Tok::RBrace {
+                            i += 1;
+                        }
+                        if i < tokens.len() && tokens[i] == Tok::RBrace {
+                            i += 1;
+                        }
+                        if matches!(tokens.get(i), Some(Tok::Ident(w)) if w == "from") {
+                            i += 1;
+                            if let Some(Tok::StrLit(path)) = tokens.get(i) {
+                                out.push(path.clone());
+                                i += 1;
+                            }
+                        }
+                    }
+                    // `import * as Ns from "path";` or `import * from "path";`
+                    Some(Tok::Star) => {
+                        i += 1;
+                        if matches!(tokens.get(i), Some(Tok::Ident(w)) if w == "as") {
+                            i += 2;
+                        }
+                        if matches!(tokens.get(i), Some(Tok::Ident(w)) if w == "from") {
+                            i += 1;
+                            if let Some(Tok::StrLit(path)) = tokens.get(i) {
+                                out.push(path.clone());
+                                i += 1;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                // Advance to statement terminator `;`
+                while i < tokens.len() && tokens[i] != Tok::Semi {
+                    if tokens[i] == Tok::LBrace {
+                        brace_depth += 1;
+                    } else if tokens[i] == Tok::RBrace {
+                        brace_depth = brace_depth.saturating_sub(1);
+                    }
+                    i += 1;
+                }
+                if i < tokens.len() && tokens[i] == Tok::Semi {
+                    i += 1;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+
+    out
+}
+
+/// Builds the canonical list of project-contained include directories (matching `forc` & Foundry
+/// `lib/<pkg>/src` conventions). Rejects any explicitly configured include path escaping `project_root`.
+pub fn build_project_include_dirs(
+    project_root: &Path,
+    extra_include_paths: &[PathBuf],
+) -> Result<Vec<PathBuf>> {
+    let canon_root = fs::canonicalize(project_root)
+        .wrap_err_with(|| format!("failed to canonicalize project root `{}`", project_root.display()))?;
+    let mut dirs = vec![
+        canon_root.clone(),
+        canon_root.join("src"),
+        canon_root.join("lib"),
+        canon_root.join("test"),
+    ];
+    if let Ok(rd) = fs::read_dir(canon_root.join("lib")) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir()
+                && let Ok(canon) = fs::canonicalize(&p)
+                && canon.starts_with(&canon_root)
+            {
+                dirs.push(canon.clone());
+                let src_sub = canon.join("src");
+                if src_sub.is_dir()
+                    && let Ok(canon_sub) = fs::canonicalize(&src_sub)
+                    && canon_sub.starts_with(&canon_root)
+                {
+                    dirs.push(canon_sub);
+                }
+            }
+        }
+    }
+    for inc in extra_include_paths {
+        let joined = if inc.is_absolute() { inc.clone() } else { canon_root.join(inc) };
+        if !joined.exists() {
+            continue;
+        }
+        let canon = fs::canonicalize(&joined)
+            .wrap_err_with(|| format!("failed to canonicalize include path `{}`", inc.display()))?;
+        if !canon.starts_with(&canon_root) {
+            bail!(
+                "include path `{}` resolves outside project root `{}`",
+                inc.display(),
+                canon_root.display()
+            );
+        }
+        dirs.push(canon);
+    }
+    Ok(dirs)
+}
+
 /// Collects the complete transitive local import closure of `entry_file` for deterministic
 /// Foundry build-unit caching and Fortscan reproducible verification bundles.
+///
+/// Security & determinism guarantees:
+/// - Token-aware import parsing matching `forc` (multiple imports per line, multiline, aliases,
+///   ignoring string literals & comments)
+/// - `forc`-compatible extension completion (`.for` / `.sol` when extension omitted)
+/// - Canonicalizes every resolved file and strictly enforces `canon_file.starts_with(&canon_root)`
+///   plus `{".for", ".sol"}` extension allowlist BEFORE reading any bytes from disk
+/// - Rejects absolute import paths, escaping `..` traversal, escaping symlinks, and unresolved
+///   or unreadable imports (fail-closed)
 pub fn collect_import_closure(
     entry_file: &Path,
     project_root: &Path,
     include_paths: &[PathBuf],
 ) -> Result<Vec<PathBuf>> {
-    let mut visited = BTreeSet::new();
-    let mut queue = vec![entry_file.to_path_buf()];
-    while let Some(current) = queue.pop() {
-        let canon = fs::canonicalize(&current).unwrap_or(current.clone());
-        if !visited.insert(canon.clone()) {
+    let canon_root = fs::canonicalize(project_root)
+        .wrap_err_with(|| format!("failed to canonicalize project root `{}`", project_root.display()))?;
+    let canon_entry = fs::canonicalize(entry_file)
+        .wrap_err_with(|| format!("failed to locate entry source `{}`", entry_file.display()))?;
+    if !canon_entry.starts_with(&canon_root) {
+        bail!(
+            "entry source `{}` resolves outside project root `{}`",
+            entry_file.display(),
+            canon_root.display()
+        );
+    }
+    if !is_allowed_import_extension(&canon_entry) {
+        bail!(
+            "entry source `{}` must have a `.for` or `.sol` extension",
+            canon_entry.display()
+        );
+    }
+
+    // Filter/validate include paths so none can escape canon_root.
+    let mut safe_includes = Vec::new();
+    for inc in include_paths {
+        let abs = if inc.is_absolute() { inc.clone() } else { canon_root.join(inc) };
+        if !abs.exists() {
             continue;
         }
-        let Ok(content) = fs::read_to_string(&canon) else {
+        let canon_inc = fs::canonicalize(&abs)?;
+        if !canon_inc.starts_with(&canon_root) {
+            bail!(
+                "include directory `{}` resolves outside project root `{}`",
+                inc.display(),
+                canon_root.display()
+            );
+        }
+        safe_includes.push(canon_inc);
+    }
+
+    let mut visited = BTreeSet::new();
+    let mut queue = vec![canon_entry];
+    while let Some(current) = queue.pop() {
+        if !visited.insert(current.clone()) {
             continue;
-        };
-        let parent = canon.parent().unwrap_or(project_root);
+        }
+        let content = fs::read_to_string(&current)
+            .wrap_err_with(|| format!("failed to read Forlica source `{}`", current.display()))?;
+        let parent = current.parent().unwrap_or(&canon_root);
         for imp in parse_import_specifiers(&content) {
-            if let Some(resolved) = resolve_import_path(&imp, parent, project_root, include_paths) {
-                queue.push(resolved);
-            }
+            let resolved =
+                resolve_import_path_strict(&imp, parent, &canon_root, &safe_includes).wrap_err_with(
+                    || format!("invalid import `{imp}` in `{}`", current.display()),
+                )?;
+            queue.push(resolved);
         }
     }
     Ok(visited.into_iter().collect())
 }
 
-fn parse_import_specifiers(source: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for line in strip_comments(source).lines() {
-        let trimmed = line.trim();
-        if !trimmed.starts_with("import ") && !trimmed.starts_with("import\"") {
-            continue;
-        }
-        if let Some(start) = trimmed.find('"')
-            && let Some(end_rel) = trimmed[start + 1..].find('"')
-        {
-            out.push(trimmed[start + 1..start + 1 + end_rel].to_string());
-        } else if let Some(start) = trimmed.find('\'')
-            && let Some(end_rel) = trimmed[start + 1..].find('\'')
-        {
-            out.push(trimmed[start + 1..start + 1 + end_rel].to_string());
+fn try_candidate_with_forc_extensions(base: PathBuf) -> Option<PathBuf> {
+    if base.is_file() {
+        return Some(base);
+    }
+    if base.extension().is_none() {
+        for ext in ["for", "sol"] {
+            let mut with_ext = base.clone();
+            with_ext.set_extension(ext);
+            if with_ext.is_file() {
+                return Some(with_ext);
+            }
         }
     }
-    out
+    None
 }
 
-fn resolve_import_path(
+fn resolve_import_path_strict(
     spec: &str,
     current_dir: &Path,
-    project_root: &Path,
-    include_paths: &[PathBuf],
-) -> Option<PathBuf> {
-    let mut candidates = vec![
-        current_dir.join(spec),
-        project_root.join(spec),
-        project_root.join("lib").join(spec),
-        project_root.join("src").join(spec),
-    ];
-    // Support standard Foundry remapping convention e.g. `fort-std/Test.for` -> `lib/fort-std/src/Test.for`
-    if let Some((pkg, rest)) = spec.split_once('/') {
-        candidates.push(project_root.join("lib").join(pkg).join("src").join(rest));
+    canon_root: &Path,
+    safe_include_paths: &[PathBuf],
+) -> Result<PathBuf> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        bail!("empty or invalid import specifier");
     }
-    for inc in include_paths {
-        candidates.push(inc.join(spec));
-        if let Some((pkg, rest)) = spec.split_once('/') {
-            candidates.push(inc.join(pkg).join("src").join(rest));
-        }
+    let spec_path = Path::new(trimmed);
+    if spec_path.is_absolute()
+        || trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || spec_path
+            .components()
+            .any(|c| matches!(c, Component::RootDir | Component::Prefix(_)))
+    {
+        bail!("absolute import paths are forbidden: `{trimmed}`");
     }
-    candidates.into_iter().find(|p| p.is_file())
-}
 
-fn strip_comments(src: &str) -> String {
-    let bytes = src.as_bytes();
-    let mut out = String::with_capacity(src.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-        } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                if bytes[i] == b'\n' {
-                    out.push('\n');
+    // Search in exact `build_project_include_dirs` precedence order (`src` BEFORE `lib`, plus `test`,
+    // `lib/<pkg>`, `lib/<pkg>/src`, and caller-supplied include directories).
+    let mut search_bases = vec![
+        current_dir.join(trimmed),
+        canon_root.join(trimmed),
+        canon_root.join("src").join(trimmed),
+        canon_root.join("lib").join(trimmed),
+        canon_root.join("test").join(trimmed),
+    ];
+    if let Ok(rd) = fs::read_dir(canon_root.join("lib")) {
+        let mut pkg_dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        pkg_dirs.sort();
+        for p in pkg_dirs {
+            if p.is_dir()
+                && let Ok(canon) = fs::canonicalize(&p)
+                && canon.starts_with(canon_root)
+            {
+                search_bases.push(canon.join(trimmed));
+                let src_sub = canon.join("src");
+                if src_sub.is_dir()
+                    && let Ok(canon_sub) = fs::canonicalize(&src_sub)
+                    && canon_sub.starts_with(canon_root)
+                {
+                    search_bases.push(canon_sub.join(trimmed));
                 }
-                i += 1;
             }
-            i = (i + 2).min(bytes.len());
-        } else {
-            out.push(bytes[i] as char);
-            i += 1;
         }
     }
-    out
+    if let Some((pkg, rest)) = trimmed.split_once('/') {
+        search_bases.push(canon_root.join("lib").join(pkg).join("src").join(rest));
+    }
+    for inc in safe_include_paths {
+        search_bases.push(inc.join(trimmed));
+        if let Some((pkg, rest)) = trimmed.split_once('/') {
+            search_bases.push(inc.join(pkg).join("src").join(rest));
+        }
+    }
+
+    // Check every candidate that exists on disk (even if it resolves outside project_root or has
+    // a disallowed extension, so traversal/symlink/secret-file attacks fail immediately!).
+    for base in search_bases {
+        if let Some(found) = try_candidate_with_forc_extensions(base) {
+            let canon = fs::canonicalize(&found).wrap_err_with(|| {
+                format!("failed to canonicalize import target `{}`", found.display())
+            })?;
+            if !canon.starts_with(canon_root) {
+                bail!(
+                    "import `{trimmed}` resolves outside project root `{}` (blocked path traversal / escaping symlink)",
+                    canon_root.display()
+                );
+            }
+            if !is_allowed_import_extension(&canon) {
+                bail!(
+                    "import `{trimmed}` resolves to disallowed file type `{}` (only `.for` and `.sol` are permitted)",
+                    canon.display()
+                );
+            }
+            return Ok(canon);
+        }
+    }
+
+    bail!("unresolved import `{trimmed}` (expected a `.for` or `.sol` file inside project root)")
 }
 
 /// Computes deterministic SHA3-256 over the sorted `(relative_path, content)` closure.
@@ -498,10 +1020,21 @@ pub fn compile_forlica_file(
     settings: &ForcSettings,
     only_contract: Option<&str>,
 ) -> Result<Vec<CompiledForlicaContract>> {
+    let storage = validate_storage_mode(&settings.storage)?;
+    let target = validate_target(&settings.target)?;
+    if let Some(target_name) = only_contract {
+        validate_contract_name(target_name)?;
+    }
+
     let forc = resolve_forc_binary(project_root, Some(&settings.compiler))?;
+    let compiler_sha256 = verify_compiler_sha256(&forc, settings.compiler_sha256.as_deref())?;
     let compiler_version = query_forc_version(&forc)?;
-    let src_text = fs::read_to_string(source_abs)
-        .wrap_err_with(|| format!("failed to read `{}`", source_abs.display()))?;
+
+    let include_dirs = build_project_include_dirs(project_root, &settings.include_paths)?;
+    let closure = collect_import_closure(source_abs, project_root, &include_dirs)?;
+    let canon_source = fs::canonicalize(source_abs)?;
+    let src_text = fs::read_to_string(&canon_source)
+        .wrap_err_with(|| format!("failed to read `{}`", canon_source.display()))?;
 
     let mut contracts = extract_concrete_contracts(&src_text);
     if let Some(target_name) = only_contract {
@@ -515,33 +1048,12 @@ pub fn compile_forlica_file(
         return Ok(Vec::new());
     }
 
-    let mut include_dirs: Vec<PathBuf> = vec![
-        project_root.to_path_buf(),
-        project_root.join("src"),
-        project_root.join("lib"),
-        project_root.join("test"),
-    ];
-    // Add `lib/<pkg>/src` automatically so `import "fort-std/Test.for";` works cleanly.
-    if let Ok(rd) = fs::read_dir(project_root.join("lib")) {
-        for entry in rd.flatten() {
-            let p = entry.path();
-            if p.is_dir() {
-                include_dirs.push(p.clone());
-                let src_sub = p.join("src");
-                if src_sub.is_dir() {
-                    include_dirs.push(src_sub);
-                }
-            }
-        }
-    }
-    include_dirs.extend(settings.include_paths.iter().cloned());
-
-    let closure = collect_import_closure(source_abs, project_root, &include_dirs)?;
     let source_hash = compute_source_bundle_hash(project_root, &closure)?;
     let tmp = tempfile::tempdir()?;
     let mut compiled = Vec::new();
 
     for contract_name in contracts {
+        validate_contract_name(&contract_name)?;
         let wasm_path = tmp.path().join(format!("{contract_name}.wasm"));
         let solid_path = tmp.path().join(format!("{contract_name}.solid"));
         let abi_path = tmp.path().join(format!("{contract_name}.abi.json"));
@@ -550,11 +1062,10 @@ pub fn compile_forlica_file(
 
         let mut cmd = Command::new(&forc);
         cmd.arg("build")
-            .arg(source_abs)
             .arg("--contract")
             .arg(&contract_name)
             .arg("--storage")
-            .arg(&settings.storage)
+            .arg(storage)
             .arg("--out")
             .arg(&wasm_path)
             .arg("--solid")
@@ -570,6 +1081,8 @@ pub fn compile_forlica_file(
                 cmd.arg("-I").arg(inc);
             }
         }
+        // Separate positional `<INPUT>` with `--` so filenames starting with `-` cannot inject flags.
+        cmd.arg("--").arg(&canon_source);
 
         let output = cmd
             .output()
@@ -598,7 +1111,10 @@ pub fn compile_forlica_file(
 
         let mut fip4_selectors = BTreeMap::new();
         for entry in &abi.entries {
-            if entry.kind == "function" && !entry.signature.is_empty() && !entry.selector.is_empty() {
+            if (entry.kind == "function" || entry.kind == "shielded_function")
+                && !entry.signature.is_empty()
+                && !entry.selector.is_empty()
+            {
                 fip4_selectors.insert(
                     entry.signature.clone(),
                     entry.selector.trim_start_matches("0x").to_string(),
@@ -610,15 +1126,18 @@ pub fn compile_forlica_file(
         let is_test = is_test_source(source_rel, &contract_name)
             || abi.entries.iter().any(|e| {
                 e.kind == "function"
-                    && (e.name.starts_with("test") || e.name.starts_with("invariant"))
+                    && (e.name.starts_with("test")
+                        || e.name.starts_with("Test")
+                        || e.name.starts_with("invariant"))
             });
 
         compiled.push(CompiledForlicaContract {
             source: source_rel.to_path_buf(),
             contract_name,
             compiler_version: compiler_version.clone(),
-            target: settings.target.clone(),
-            storage: settings.storage.clone(),
+            compiler_sha256: compiler_sha256.clone(),
+            target: target.to_string(),
+            storage: storage.to_string(),
             source_hash: source_hash.clone(),
             artifact_hash,
             component_wasm,
@@ -634,21 +1153,25 @@ pub fn compile_forlica_file(
     Ok(compiled)
 }
 
-/// Resolves the `forlica-foundry-adapter` binary (configured path, sibling of `forge`, or `PATH`).
+/// Resolves the `forlica-foundry-adapter` binary safely (sibling of `forge` or `PATH`,
+/// NEVER inside `project_root`).
 pub fn resolve_adapter_binary(project_root: &Path, configured: Option<&Path>) -> Option<PathBuf> {
     if let Some(p) = configured {
-        let full = if p.is_absolute() { p.to_path_buf() } else { project_root.join(p) };
-        if full.is_file() {
-            return Some(full);
+        let name = p.to_str()?;
+        if name != "forlica-foundry-adapter" && name != "forlica-foundry-adapter.exe" {
+            return None;
         }
     }
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
         let sibling = dir.join("forlica-foundry-adapter");
-        if sibling.is_file() {
-            return Some(sibling);
+        if sibling.is_file()
+            && let Ok(safe) =
+                ensure_not_inside_project_root(&sibling, project_root, "forlica-foundry-adapter")
+        {
+            return Some(safe);
         }
     }
-    search_path_for_binary("forlica-foundry-adapter")
+    search_path_for_binary("forlica-foundry-adapter", project_root)
 }
