@@ -1,0 +1,357 @@
+//! Query-level SMT-LIB assertion emission with common-subexpression bindings.
+
+use super::{normalize::ConstraintContext, *};
+
+mod int;
+
+pub(super) use int::{has_nonlinear_arithmetic, write_int_query};
+
+pub(super) fn write_smt_assertions(
+    cx: &SymCx,
+    out: &mut String,
+    constraints: &[SymBoolExpr],
+) -> Result<(), SymbolicError> {
+    if constraints.is_empty() {
+        return Ok(());
+    }
+    if constraints.iter().any(SymBoolExpr::contains_gasleft) {
+        return Err(SymbolicError::Unsupported("GAS/gasleft() not modeled"));
+    }
+
+    let plan = SmtCsePlan::new(constraints, narrow_division_widths(constraints));
+    let writer = SmtCseWriter { cx, plan: &plan };
+    // define binding_0 = term_0
+    // ...
+    // define binding_n = term_n
+    // assert constraint_0
+    // ...
+    // assert constraint_n
+    for (idx, binding) in plan.bindings.iter().enumerate() {
+        out.push_str("(define-fun ");
+        binding.write_definition_header(out, idx);
+        match binding {
+            SmtBinding::Expr(expr) => writer.write_expr_kind(out, expr),
+            SmtBinding::Bool(expr) => writer.write_bool_kind(out, expr),
+        }
+        out.push_str(")\n");
+    }
+    for constraint in constraints {
+        out.push_str("(assert ");
+        writer.write_bool(out, constraint);
+        out.push_str(")\n");
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct SmtCseVisit {
+    count: usize,
+    binding: Option<usize>,
+    collected: bool,
+}
+
+impl SmtCseVisit {
+    /// Records a visit in the counting or binding pass and returns whether it is the first one.
+    const fn first(&mut self, bind: bool) -> bool {
+        if bind {
+            !std::mem::replace(&mut self.collected, true)
+        } else {
+            self.count += 1;
+            self.count == 1
+        }
+    }
+}
+
+struct SmtCsePlan {
+    expr_visits: HashMap<SymExpr, SmtCseVisit>,
+    bool_visits: HashMap<SymBoolExpr, SmtCseVisit>,
+    bindings: Vec<SmtBinding>,
+    narrow_divisions: HashMap<SymExpr, usize>,
+}
+
+impl SmtCsePlan {
+    fn new(constraints: &[SymBoolExpr], narrow_divisions: HashMap<SymExpr, usize>) -> Self {
+        let mut plan = Self {
+            expr_visits: HashMap::default(),
+            bool_visits: HashMap::default(),
+            bindings: Vec::new(),
+            narrow_divisions,
+        };
+        for bind in [false, true] {
+            for constraint in constraints {
+                plan.walk_bool(constraint, bind);
+            }
+        }
+        plan
+    }
+
+    /// Walks `expr` once per pass: the counting pass counts its occurrences, and the binding pass
+    /// binds each repeated one after its operands, so definitions precede their uses.
+    fn walk_expr(&mut self, expr: &SymExpr, bind: bool) {
+        if !self.expr_visits.entry(expr.clone()).or_default().first(bind) {
+            return;
+        }
+        ensure_sufficient_stack(|| match expr.kind() {
+            SymExprKind::Const(_)
+            | SymExprKind::Var(_)
+            | SymExprKind::GasLeft(_)
+            | SymExprKind::Keccak { .. }
+            | SymExprKind::Hash { .. } => {}
+            SymExprKind::Not(value) => self.walk_expr(value, bind),
+            SymExprKind::BinOp(op, left, right) => {
+                self.walk_expr(left, bind);
+                self.walk_expr(right, bind);
+                // Narrow unsigned division emits the divisor again for its zero case.
+                if *op == SymBinOp::UDiv && self.narrow_divisions.contains_key(expr) {
+                    self.walk_expr(right, bind);
+                }
+            }
+            SymExprKind::TernOp(_, left, right, modulus) => {
+                self.walk_expr(modulus, bind);
+                self.walk_expr(left, bind);
+                self.walk_expr(right, bind);
+                self.walk_expr(modulus, bind);
+            }
+            SymExprKind::Ite(cond, left, right) => {
+                self.walk_bool(cond, bind);
+                self.walk_expr(left, bind);
+                self.walk_expr(right, bind);
+            }
+        });
+        if bind
+            && Self::expr_can_bind(expr)
+            && let Some(visit) = self.expr_visits.get_mut(expr)
+            && visit.count > 1
+        {
+            visit.binding = Some(self.bindings.len());
+            self.bindings.push(SmtBinding::Expr(expr.clone()));
+        }
+    }
+
+    fn walk_bool(&mut self, expr: &SymBoolExpr, bind: bool) {
+        if !self.bool_visits.entry(expr.clone()).or_default().first(bind) {
+            return;
+        }
+        ensure_sufficient_stack(|| match expr.kind() {
+            SymBoolExprKind::Const(_) => {}
+            SymBoolExprKind::Not(value) => self.walk_bool(value, bind),
+            SymBoolExprKind::And(values) => {
+                for value in values.iter() {
+                    self.walk_bool(value, bind);
+                }
+            }
+            SymBoolExprKind::Cmp(_, left, right) => {
+                self.walk_expr(left, bind);
+                self.walk_expr(right, bind);
+            }
+        });
+        if bind
+            && expr.as_const().is_none()
+            && let Some(visit) = self.bool_visits.get_mut(expr)
+            && visit.count > 1
+        {
+            visit.binding = Some(self.bindings.len());
+            self.bindings.push(SmtBinding::Bool(expr.clone()));
+        }
+    }
+
+    fn expr_can_bind(expr: &SymExpr) -> bool {
+        !matches!(
+            expr.kind(),
+            SymExprKind::Const(_)
+                | SymExprKind::Var(_)
+                | SymExprKind::GasLeft(_)
+                | SymExprKind::Keccak { .. }
+                | SymExprKind::Hash { .. }
+        )
+    }
+}
+
+enum SmtBinding {
+    Expr(SymExpr),
+    Bool(SymBoolExpr),
+}
+
+impl SmtBinding {
+    fn write_definition_header(&self, out: &mut String, idx: usize) {
+        let _ = match self {
+            Self::Expr(_) => write!(out, "__sym_expr_{idx} () (_ BitVec 256) "),
+            Self::Bool(_) => write!(out, "__sym_bool_{idx} () Bool "),
+        };
+    }
+}
+
+struct SmtCseWriter<'a> {
+    cx: &'a SymCx,
+    plan: &'a SmtCsePlan,
+}
+
+impl SmtCseWriter<'_> {
+    fn write_expr(&self, out: &mut String, expr: &SymExpr) {
+        if let Some(idx) = self.plan.expr_visits.get(expr).and_then(|visit| visit.binding) {
+            let _ = write!(out, "__sym_expr_{idx}");
+            return;
+        }
+        ensure_sufficient_stack(|| self.write_expr_kind(out, expr));
+    }
+
+    fn write_expr_kind(&self, out: &mut String, expr: &SymExpr) {
+        match expr.kind() {
+            SymExprKind::Const(value) => {
+                let _ = write!(out, "(_ bv{value} 256)");
+            }
+            SymExprKind::Var(symbol)
+            | SymExprKind::GasLeft(symbol)
+            | SymExprKind::Keccak { name: symbol, .. }
+            | SymExprKind::Hash { name: symbol, .. } => out.push_str(self.cx.symbol_name(*symbol)),
+            SymExprKind::Not(value) => {
+                out.push_str("(bvnot ");
+                self.write_expr(out, value);
+                out.push(')');
+            }
+            SymExprKind::BinOp(op, left, right) => {
+                if let Some(width) = self.plan.narrow_divisions.get(expr) {
+                    self.write_narrow_division(out, *op, left, right, *width);
+                    return;
+                }
+                if *op == SymBinOp::MulHigh {
+                    out.push_str("((_ extract 511 256) (bvmul ((_ zero_extend 256) ");
+                    self.write_expr(out, left);
+                    out.push_str(") ((_ zero_extend 256) ");
+                    self.write_expr(out, right);
+                    out.push_str(")))");
+                    return;
+                }
+                let _ = write!(out, "({} ", op.smt());
+                self.write_expr(out, left);
+                out.push(' ');
+                self.write_expr(out, right);
+                out.push(')');
+            }
+            SymExprKind::TernOp(op, left, right, modulus) => {
+                self.write_wide_modular_arithmetic(out, op.smt(), left, right, modulus);
+            }
+            SymExprKind::Ite(cond, left, right) => {
+                out.push_str("(ite ");
+                self.write_bool(out, cond);
+                out.push(' ');
+                self.write_expr(out, left);
+                out.push(' ');
+                self.write_expr(out, right);
+                out.push(')');
+            }
+        }
+    }
+
+    /// Writes a division whose operands fit `width` bits over that width.
+    ///
+    /// `bvurem` by zero returns the dividend at any width. `bvudiv` by zero returns all ones, so
+    /// that case keeps the 256-bit result.
+    fn write_narrow_division(
+        &self,
+        out: &mut String,
+        op: SymBinOp,
+        left: &SymExpr,
+        right: &SymExpr,
+        width: usize,
+    ) {
+        if op == SymBinOp::UDiv {
+            out.push_str("(ite (= ");
+            self.write_expr(out, right);
+            let _ = write!(out, " (_ bv0 256)) (_ bv{} 256) ", U256::MAX);
+        }
+        let _ = write!(
+            out,
+            "((_ zero_extend {}) ({} ((_ extract {} 0) ",
+            256 - width,
+            op.smt(),
+            width - 1
+        );
+        self.write_expr(out, left);
+        let _ = write!(out, ") ((_ extract {} 0) ", width - 1);
+        self.write_expr(out, right);
+        out.push_str(")))");
+        if op == SymBinOp::UDiv {
+            out.push(')');
+        }
+    }
+
+    fn write_wide_modular_arithmetic(
+        &self,
+        out: &mut String,
+        (op, reduce): (&'static str, &'static str),
+        left: &SymExpr,
+        right: &SymExpr,
+        modulus: &SymExpr,
+    ) {
+        // if modulus == 0:
+        //   0
+        // else:
+        //   low_256((zext(left) op zext(right)) reduce zext(modulus))
+        out.push_str("(ite (= ");
+        self.write_expr(out, modulus);
+        let _ = write!(
+            out,
+            " (_ bv0 256)) (_ bv0 256) ((_ extract 255 0) ({reduce} ({op} ((_ zero_extend 256) "
+        );
+        self.write_expr(out, left);
+        out.push_str(") ((_ zero_extend 256) ");
+        self.write_expr(out, right);
+        out.push_str(")) ((_ zero_extend 256) ");
+        self.write_expr(out, modulus);
+        out.push_str("))))");
+    }
+
+    fn write_bool(&self, out: &mut String, expr: &SymBoolExpr) {
+        if let Some(idx) = self.plan.bool_visits.get(expr).and_then(|visit| visit.binding) {
+            let _ = write!(out, "__sym_bool_{idx}");
+            return;
+        }
+        ensure_sufficient_stack(|| self.write_bool_kind(out, expr));
+    }
+
+    fn write_bool_kind(&self, out: &mut String, expr: &SymBoolExpr) {
+        match expr.kind() {
+            SymBoolExprKind::Const(value) => out.push_str(if *value { "true" } else { "false" }),
+            SymBoolExprKind::Not(value) => {
+                out.push_str("(not ");
+                self.write_bool(out, value);
+                out.push(')');
+            }
+            SymBoolExprKind::And(values) => {
+                out.push_str("(and");
+                for value in values.iter() {
+                    out.push(' ');
+                    self.write_bool(out, value);
+                }
+                out.push(')');
+            }
+            SymBoolExprKind::Cmp(op, left, right) => {
+                let _ = write!(out, "({} ", op.smt());
+                self.write_expr(out, left);
+                out.push(' ');
+                self.write_expr(out, right);
+                out.push(')');
+            }
+        }
+    }
+}
+
+/// Returns the bit width each unsigned division can run at once the constraints bound both
+/// operands, so the solver bit-blasts a narrow divider instead of a 256-bit one.
+fn narrow_division_widths(constraints: &[SymBoolExpr]) -> HashMap<SymExpr, usize> {
+    let context = ConstraintContext::new(constraints);
+    let mut widths = HashMap::default();
+    for constraint in constraints {
+        let _ = constraint.visit_exprs(&mut |expr| {
+            if let SymExprKind::BinOp(SymBinOp::UDiv | SymBinOp::URem, left, right) = expr.kind() {
+                let width = context.unsigned_bits(left).max(context.unsigned_bits(right));
+                if width < 256 {
+                    widths.insert(expr.clone(), width);
+                }
+            }
+            ControlFlow::<()>::Continue(())
+        });
+    }
+    widths
+}

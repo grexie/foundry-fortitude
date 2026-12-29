@@ -1,0 +1,259 @@
+//! Fortscan reproducible source verification provider for `forge verify-contract --network fortitude`.
+
+use crate::{
+    DEFAULT_FORTSCAN_URL, MARANAIA_CHAIN_ID,
+    address::FortAddress,
+    compiler::{ForcSettings, collect_import_closure, compile_forlica_file},
+    fortscan_network_slug,
+    rpc::FortitudeRpcClient,
+};
+use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
+use eyre::{Context, Result, bail};
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+/// Parameters for submitting a Fortitude contract verification bundle to Fortscan.
+#[derive(Debug, Clone)]
+pub struct FortscanVerifyRequest {
+    pub project_root: PathBuf,
+    pub address: String,
+    pub source_path: PathBuf,
+    pub contract_name: Option<String>,
+    pub rpc_url: Option<String>,
+    pub chain_id: Option<u64>,
+    pub fortscan_url: Option<String>,
+    pub api_key: Option<String>,
+    pub storage: String,
+    pub compiler: Option<String>,
+    pub init_args_hex: Option<String>,
+    pub deploy_height: Option<u64>,
+    pub deploy_tx: Option<String>,
+    pub skip_onchain_check: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FortscanVerifyResponse {
+    pub verified: bool,
+    pub address: String,
+    pub chain_id: u64,
+    pub code_hash: String,
+    pub source_hash: String,
+    pub compiler_version: String,
+    pub explorer_url: String,
+    pub response: Value,
+}
+
+/// Independently compiles the Forlica source with pinned `forc`, compares the reproduced WASM
+/// `code_hash` against the live on-chain commitment (unless `skip_onchain_check`), and submits
+/// the complete reproducible source bundle to Fortscan (`POST /api/v1/verify`).
+pub async fn verify_contract_on_fortscan(
+    req: FortscanVerifyRequest,
+) -> Result<FortscanVerifyResponse> {
+    let addr = FortAddress::parse_flexible(&req.address)?;
+    let canonical_addr = addr.to_bech32m();
+
+    let source_abs = if req.source_path.is_absolute() {
+        req.source_path.clone()
+    } else {
+        req.project_root.join(&req.source_path)
+    };
+    if !source_abs.is_file() {
+        bail!("Forlica source file not found: `{}`", source_abs.display());
+    }
+    let source_rel = source_abs
+        .strip_prefix(&req.project_root)
+        .unwrap_or(&req.source_path)
+        .to_path_buf();
+
+    let mut settings = ForcSettings {
+        storage: req.storage.clone(),
+        ..ForcSettings::default()
+    };
+    if let Some(ref c) = req.compiler {
+        settings.compiler = c.clone();
+    }
+
+    let compiled_list = compile_forlica_file(
+        &req.project_root,
+        &source_abs,
+        &source_rel,
+        &settings,
+        req.contract_name.as_deref(),
+    )?;
+    let compiled = compiled_list
+        .into_iter()
+        .next()
+        .ok_or_else(|| eyre::eyre!("no concrete contract found in `{}`", source_rel.display()))?;
+
+    let mut chain_id = req.chain_id.unwrap_or(MARANAIA_CHAIN_ID);
+    let local_code_hash = compiled.artifact_hash.trim_start_matches("0x").to_ascii_lowercase();
+
+    // Optional (default-on) on-chain code commitment comparison before submitting to Fortscan.
+    if !req.skip_onchain_check
+        && let Some(ref rpc_url) = req.rpc_url
+    {
+        let rpc = FortitudeRpcClient::new(rpc_url)?;
+        if req.chain_id.is_none()
+            && let Ok(st) = rpc.status().await
+            && st.chain_id != 0
+        {
+            chain_id = st.chain_id;
+        }
+        let code_info = rpc.get_code_info(&canonical_addr).await?;
+        if !code_info.has_code {
+            bail!(
+                "no contract bytecode deployed at `{canonical_addr}` on `{}`",
+                rpc.base_url()
+            );
+        }
+        if let Some(ref remote_hash) = code_info.code_hash {
+            let clean_remote = remote_hash.trim_start_matches("0x").to_ascii_lowercase();
+            if clean_remote != local_code_hash {
+                bail!(
+                    "on-chain code commitment mismatch for `{canonical_addr}`:\n  \
+                     on-chain:   0x{clean_remote}\n  \
+                     reproduced: 0x{local_code_hash}\n\
+                     Ensure compiler version (`forc {}`) and storage mode (`{}`) match deployment.",
+                    compiled.compiler_version,
+                    compiled.storage
+                );
+            }
+        }
+    }
+
+    // Build reproducible source file map.
+    let closure = collect_import_closure(
+        &source_abs,
+        &req.project_root,
+        &[req.project_root.join("src"), req.project_root.join("lib")],
+    )?;
+    let canon_root = fs::canonicalize(&req.project_root).unwrap_or_else(|_| req.project_root.clone());
+    let mut files_map: BTreeMap<String, String> = BTreeMap::new();
+    for file in &closure {
+        let rel = file
+            .strip_prefix(&canon_root)
+            .or_else(|_| file.strip_prefix(&req.project_root))
+            .unwrap_or(file)
+            .to_string_lossy()
+            .replace('\\', "/");
+        files_map.insert(rel, fs::read_to_string(file)?);
+    }
+    let entry_file = source_rel.to_string_lossy().replace('\\', "/");
+    if !files_map.contains_key(&entry_file) {
+        files_map.insert(entry_file.clone(), fs::read_to_string(&source_abs)?);
+    }
+
+    let api_key = req
+        .api_key
+        .clone()
+        .or_else(|| std::env::var("FORTSCAN_API_KEY").ok())
+        .or_else(|| std::env::var("VERIFIER_API_KEY").ok())
+        .ok_or_else(|| {
+            eyre::eyre!(
+                "missing Fortscan API key: pass `--verifier-api-key <fs_live_...>` or set `FORTSCAN_API_KEY`"
+            )
+        })?;
+
+    let fortscan_url = req
+        .fortscan_url
+        .as_deref()
+        .unwrap_or(DEFAULT_FORTSCAN_URL)
+        .trim_end_matches('/');
+
+    let mut payload = json!({
+        "chainId": chain_id,
+        "address": canonical_addr,
+        "forcVersion": format!("v{}", compiled.compiler_version.trim_start_matches('v')),
+        "storageTarget": compiled.storage,
+        "entryFile": entry_file,
+        "files": files_map,
+        "abi": compiled.abi.entries,
+        "name": compiled.contract_name,
+        "codeHash": local_code_hash,
+        "codeSize": compiled.component_wasm.len(),
+        "sourceHash": compiled.source_hash,
+    });
+    if compiled.component_wasm.len() <= 256 * 1024 {
+        payload["compiledWasmBase64"] = json!(BASE64.encode(&compiled.component_wasm));
+    }
+    if let Some(ref layout) = compiled.storage_layout {
+        payload["layout"] = normalize_layout_for_fortscan(layout);
+    }
+    if let Some(ref circuits) = compiled.circuits {
+        payload["l2_circuits"] = circuits.clone();
+    }
+    if let Some(ref ia) = req.init_args_hex {
+        payload["initArgsHex"] = json!(ia.trim_start_matches("0x"));
+    }
+    if let Some(dh) = req.deploy_height {
+        payload["deployHeight"] = json!(dh);
+    }
+    if let Some(ref dtx) = req.deploy_tx {
+        payload["deployTx"] = json!(dtx.trim_start_matches("0x"));
+    }
+
+    let verify_url = format!("{fortscan_url}/api/v1/verify");
+    let http = Client::builder().timeout(Duration::from_secs(60)).build()?;
+    let resp = http
+        .post(&verify_url)
+        .bearer_auth(&api_key)
+        .json(&payload)
+        .send()
+        .await
+        .wrap_err_with(|| format!("failed to POST {verify_url}"))?;
+    let status = resp.status();
+    let val: Value = resp.json().await.wrap_err("invalid JSON from Fortscan /api/v1/verify")?;
+    if !status.is_success() || val.get("verified").and_then(|v| v.as_bool()) != Some(true) {
+        bail!(
+            "Fortscan verification failed (HTTP {status}): {}",
+            val.get("error").and_then(|e| e.as_str()).unwrap_or("unknown error")
+        );
+    }
+
+    let slug = fortscan_network_slug(chain_id);
+    let explorer_url = format!("{fortscan_url}/{slug}/contract/{canonical_addr}#code");
+    Ok(FortscanVerifyResponse {
+        verified: true,
+        address: canonical_addr,
+        chain_id,
+        code_hash: compiled.artifact_hash,
+        source_hash: compiled.source_hash,
+        compiler_version: compiled.compiler_version,
+        explorer_url,
+        response: val,
+    })
+}
+
+fn normalize_layout_for_fortscan(parsed: &Value) -> Value {
+    if let Some(storage) = parsed.get("storage").and_then(|v| v.as_array()) {
+        let fields: Vec<Value> = storage
+            .iter()
+            .map(|f| {
+                json!({
+                    "name": f["name"],
+                    "type": f.get("ty").or_else(|| f.get("type")).cloned().unwrap_or(json!("uint256")),
+                    "slot": f["slot"].to_string().trim_matches('"'),
+                    "offset": f.get("offset").cloned().unwrap_or(json!(0)),
+                })
+            })
+            .collect();
+        json!({
+            "version": parsed.get("format").and_then(|v| v.as_str()).unwrap_or("forlica-slots-v1"),
+            "fields": fields,
+        })
+    } else {
+        parsed.clone()
+    }
+}
+
+/// Checks whether a target path looks like a Forlica `.for` contract source.
+pub fn is_forlica_target(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("for"))
+}

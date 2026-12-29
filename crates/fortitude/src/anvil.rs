@@ -1,0 +1,514 @@
+//! Anvil-compatible local Fortitude network (`anvil --network fortitude`).
+//!
+//! Serves the native Fortitude REST & JSON-RPC surface (`/healthz`, `/status`, `/call`, `/deploy`,
+//! `/tx`, `/code/:address`, `/receipt/:hash`, `/storage/:address/:slot`, `/nullifier/:hex`, and
+//! `POST /` / `POST /rpc` JSON-RPC including `fort_call`, `fort_chainId`, `fort_blockNumber`,
+//! `fort_advanceEpoch`, `fort_dealShielded`, `fort_stateRoot`) backed by [`FortitudeVm`].
+
+use crate::{
+    MARANAIA_CHAIN_ID,
+    address::FortAddress,
+    cheatcodes::{BLOCKS_PER_EPOCH, MS_PER_BLOCK},
+    vm::{CallFrame, DEFAULT_TEST_FUEL, ExecOutcome, FortitudeVm, WorldState},
+};
+use axum::{
+    Json, Router,
+    extract::{Path as AxumPath, State},
+    http::StatusCode,
+    response::IntoResponse,
+    routing::{get, post},
+};
+use eyre::Result;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha3::{Digest, Sha3_256};
+use std::{
+    collections::BTreeMap,
+    net::{IpAddr, SocketAddr},
+    sync::{Arc, Mutex},
+};
+
+/// Startup options for `anvil --network fortitude`.
+#[derive(Debug, Clone)]
+pub struct FortAnvilConfig {
+    pub host: IpAddr,
+    pub port: u16,
+    pub chain_id: u64,
+    pub accounts: u64,
+    pub balance: u64,
+    pub silent: bool,
+}
+
+impl Default for FortAnvilConfig {
+    fn default() -> Self {
+        Self {
+            host: IpAddr::from([127, 0, 0, 1]),
+            port: 8545,
+            chain_id: MARANAIA_CHAIN_ID,
+            accounts: 10,
+            balance: 10_000,
+            silent: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalReceipt {
+    pub tx_hash: String,
+    pub status: String,
+    pub block_height: u64,
+    pub fuel_used: u64,
+    pub deployed_contract: Option<String>,
+    pub output_hex: Option<String>,
+    pub revert_reason: Option<String>,
+    pub events: Vec<Value>,
+}
+
+#[derive(Clone)]
+struct DevnetState {
+    chain_id: u64,
+    vm: FortitudeVm,
+    world: Arc<Mutex<WorldState>>,
+    receipts: Arc<Mutex<BTreeMap<String, LocalReceipt>>>,
+    dev_accounts: Vec<FortAddress>,
+}
+
+/// Derives deterministic local devnet `fort1...` accounts matching Anvil ergonomics.
+pub fn derive_dev_accounts(count: u64) -> Vec<FortAddress> {
+    (0..count)
+        .map(|i| {
+            let mut h = Sha3_256::new();
+            h.update(b"FOUNDRY_FORTITUDE_ANVIL_ACCOUNT_V1");
+            h.update(i.to_le_bytes());
+            FortAddress(h.finalize().into())
+        })
+        .collect()
+}
+
+/// Runs the local Fortitude Anvil server until Ctrl-C / shutdown signal.
+pub async fn run_fortitude_anvil(cfg: FortAnvilConfig) -> Result<()> {
+    let vm = FortitudeVm::new()?;
+    let mut world = WorldState::new();
+    let dev_accounts = derive_dev_accounts(cfg.accounts.max(1));
+    let initial_base_units = (cfg.balance as u128).saturating_mul(1_000_000_000);
+    for acct in &dev_accounts {
+        world.cheatcodes.shielded_balances.insert(acct.0, initial_base_units);
+    }
+
+    let state = DevnetState {
+        chain_id: cfg.chain_id,
+        vm,
+        world: Arc::new(Mutex::new(world)),
+        receipts: Arc::new(Mutex::new(BTreeMap::new())),
+        dev_accounts: dev_accounts.clone(),
+    };
+
+    let app = Router::new()
+        .route("/healthz", get(handle_healthz))
+        .route("/status", get(handle_status))
+        .route("/call", post(handle_call))
+        .route("/deploy", post(handle_deploy))
+        .route("/tx", post(handle_tx))
+        .route("/code/{address}", get(handle_code))
+        .route("/receipt/{tx_hash}", get(handle_receipt))
+        .route("/storage/{address}/{slot}", get(handle_storage))
+        .route("/nullifier/{hash}", get(handle_nullifier))
+        .route("/", post(handle_json_rpc))
+        .route("/rpc", post(handle_json_rpc))
+        .with_state(state);
+
+    let addr = SocketAddr::new(cfg.host, cfg.port);
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let bound = listener.local_addr()?;
+
+    if !cfg.silent {
+        println!("\n                             _   _");
+        println!("                            (_) | |");
+        println!("      __ _   _ __   __   __  _  | |  (Fortitude WASI Preview 2)");
+        println!("     / _` | | '_ \\  \\ \\ / / | | | |");
+        println!("    | (_| | | | | |  \\ V /  | | | |");
+        println!("     \\__,_| |_| |_|   \\_/   |_| |_|\n");
+        println!("    Chain ID:   {} (Fortitude Local Devnet)", cfg.chain_id);
+        println!("    Protocol:   V14 (WASI Preview 2 / FIP-4 / FIP-114 / FIP-115)");
+        println!("    Available Shielded Dev Accounts ({} FORT each):", cfg.balance);
+        for (i, a) in dev_accounts.iter().enumerate() {
+            println!("    ({i}) {} (tag32: {})", a.to_bech32m(), a.to_hex_prefixed());
+        }
+        println!("\nListening on http://{bound}");
+    }
+
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await?;
+    Ok(())
+}
+
+async fn handle_healthz() -> impl IntoResponse {
+    Json(json!({ "status": "ok", "network": "fortitude" }))
+}
+
+async fn handle_status(State(st): State<DevnetState>) -> impl IntoResponse {
+    let w = st.world.lock().unwrap();
+    let root = hex::encode(w.compute_state_root());
+    Json(json!({
+        "network": "fortitude",
+        "chain_id": st.chain_id,
+        "height": w.cheatcodes.block_height,
+        "finalized_height": w.cheatcodes.block_height,
+        "epoch": w.cheatcodes.epoch,
+        "timestamp_ms": w.cheatcodes.block_timestamp_ms,
+        "state_root": root,
+        "protocol_version": 14,
+        "version": "0.8.4-anvil",
+        "min_sdk_version": "0.8.3",
+        "shielded_digest_version": 2,
+    }))
+}
+
+async fn handle_call(State(st): State<DevnetState>, Json(v): Json<Value>) -> impl IntoResponse {
+    let Some(to_s) = v.get("to").and_then(|x| x.as_str()) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "missing `to` address" })));
+    };
+    let Ok(to) = FortAddress::parse_flexible(to_s) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid `to` address" })));
+    };
+    let data_hex = v.get("data_hex").or_else(|| v.get("data")).and_then(|x| x.as_str()).unwrap_or("");
+    let Ok(payload) = hex::decode(data_hex.trim_start_matches("0x")) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid `data_hex`" })));
+    };
+    let caller_tag = v
+        .get("caller_tag_hex")
+        .or_else(|| v.get("caller_tag"))
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .and_then(|s| FortAddress::parse_flexible(s).ok())
+        .map(|a| a.0)
+        .unwrap_or([0u8; 32]);
+
+    // Execute read-only against a cloned snapshot so `/call` never mutates devnet state.
+    let snapshot = Arc::new(Mutex::new(st.world.lock().unwrap().clone()));
+    let res = st
+        .vm
+        .execute_call(
+            snapshot.clone(),
+            CallFrame {
+                contract_address: to.0,
+                caller_tag,
+                disclosed_value: None,
+                attached_value_commitment: [0u8; 32],
+                is_static: true,
+                depth: 0,
+            },
+            payload,
+            DEFAULT_TEST_FUEL,
+        )
+        .await;
+
+    let (height, state_root) = {
+        let w = st.world.lock().unwrap();
+        (w.cheatcodes.block_height, hex::encode(w.compute_state_root()))
+    };
+    match res {
+        Ok(ExecOutcome::Success { output, .. }) => (
+            StatusCode::OK,
+            Json(json!({
+                "output_hex": hex::encode(output),
+                "caller_tag_hex": hex::encode(caller_tag),
+                "height": height,
+                "state_root": state_root,
+            })),
+        ),
+        Ok(ExecOutcome::Reverted { reason, .. }) => {
+            (StatusCode::BAD_REQUEST, Json(json!({ "error": reason })))
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
+    }
+}
+
+async fn handle_deploy(State(st): State<DevnetState>, Json(v): Json<Value>) -> impl IntoResponse {
+    let Some(wasm_hex) = v.get("wasm_hex").and_then(|x| x.as_str()) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "missing `wasm_hex`" })));
+    };
+    let Ok(wasm) = hex::decode(wasm_hex.trim_start_matches("0x")) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid `wasm_hex`" })));
+    };
+    let creator = v
+        .get("caller_tag_hex")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .and_then(|s| FortAddress::parse_flexible(s).ok())
+        .map(|a| a.0)
+        .unwrap_or(st.dev_accounts[0].0);
+
+    let salt = v
+        .get("salt_hex")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .and_then(|s| hex::decode(s.trim_start_matches("0x")).ok())
+        .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
+        .unwrap_or_else(|| {
+            let mut w = st.world.lock().unwrap();
+            w.deploy_nonce += 1;
+            let mut s = [0u8; 32];
+            s[..8].copy_from_slice(&w.deploy_nonce.to_le_bytes());
+            s
+        });
+
+    let init_payload = v
+        .get("init_calldata_hex")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .and_then(|s| hex::decode(s.trim_start_matches("0x")).ok());
+
+    match st.vm.deploy_contract(st.world.clone(), creator, salt, wasm, init_payload, DEFAULT_TEST_FUEL).await {
+        Ok((addr, code_hash, init_out)) => {
+            let height = {
+                let mut w = st.world.lock().unwrap();
+                w.cheatcodes.block_height += 1;
+                w.cheatcodes.block_timestamp_ms += MS_PER_BLOCK;
+                w.cheatcodes.block_height
+            };
+            let tx_hash_bytes: [u8; 32] = Sha3_256::new()
+                .chain_update(b"LOCAL_DEPLOY_TX")
+                .chain_update(addr.0)
+                .chain_update(height.to_le_bytes())
+                .finalize()
+                .into();
+            let tx_hash = hex::encode(tx_hash_bytes);
+            let (status, fuel_used, revert_reason) = match init_out {
+                Some(ExecOutcome::Reverted { reason, fuel_used }) => {
+                    ("reverted".to_string(), fuel_used, Some(reason))
+                }
+                Some(ExecOutcome::Success { fuel_used, .. }) => ("success".to_string(), fuel_used, None),
+                None => ("success".to_string(), 0, None),
+            };
+            let receipt = LocalReceipt {
+                tx_hash: format!("0x{tx_hash}"),
+                status: status.clone(),
+                block_height: height,
+                fuel_used,
+                deployed_contract: Some(addr.to_bech32m()),
+                output_hex: None,
+                revert_reason: revert_reason.clone(),
+                events: Vec::new(),
+            };
+            st.receipts.lock().unwrap().insert(tx_hash.clone(), receipt);
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "address": addr.to_bech32m(),
+                    "code_hash": hex::encode(code_hash),
+                    "tx_hash": format!("0x{tx_hash}"),
+                    "block_height": height,
+                    "status": status,
+                    "revert_reason": revert_reason,
+                })),
+            )
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))),
+    }
+}
+
+async fn handle_tx(State(st): State<DevnetState>, Json(v): Json<Value>) -> impl IntoResponse {
+    let Some(to_s) = v.get("to").and_then(|x| x.as_str()) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "missing `to` address" })));
+    };
+    let Ok(to) = FortAddress::parse_flexible(to_s) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid `to` address" })));
+    };
+    let data_hex = v.get("data_hex").or_else(|| v.get("data")).and_then(|x| x.as_str()).unwrap_or("");
+    let Ok(payload) = hex::decode(data_hex.trim_start_matches("0x")) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid `data_hex`" })));
+    };
+    let caller_tag = v
+        .get("caller_tag_hex")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .and_then(|s| FortAddress::parse_flexible(s).ok())
+        .map(|a| a.0)
+        .unwrap_or(st.dev_accounts[0].0);
+
+    let outcome = st
+        .vm
+        .execute_call(
+            st.world.clone(),
+            CallFrame {
+                contract_address: to.0,
+                caller_tag,
+                disclosed_value: None,
+                attached_value_commitment: [0u8; 32],
+                is_static: false,
+                depth: 0,
+            },
+            payload.clone(),
+            DEFAULT_TEST_FUEL,
+        )
+        .await;
+
+    let height = {
+        let mut w = st.world.lock().unwrap();
+        w.cheatcodes.block_height += 1;
+        w.cheatcodes.block_timestamp_ms += MS_PER_BLOCK;
+        w.cheatcodes.block_height
+    };
+    let tx_hash_bytes: [u8; 32] = Sha3_256::new()
+        .chain_update(b"LOCAL_CALL_TX")
+        .chain_update(to.0)
+        .chain_update(&payload)
+        .chain_update(height.to_le_bytes())
+        .finalize()
+        .into();
+    let tx_hash = hex::encode(tx_hash_bytes);
+
+    match outcome {
+        Ok(ExecOutcome::Success { output, fuel_used, events }) => {
+            let ev_json: Vec<Value> = events
+                .into_iter()
+                .map(|(em, raw)| json!({ "emitter": FortAddress(em).to_bech32m(), "data_hex": hex::encode(raw) }))
+                .collect();
+            let receipt = LocalReceipt {
+                tx_hash: format!("0x{tx_hash}"),
+                status: "success".to_string(),
+                block_height: height,
+                fuel_used,
+                deployed_contract: None,
+                output_hex: Some(hex::encode(&output)),
+                revert_reason: None,
+                events: ev_json,
+            };
+            st.receipts.lock().unwrap().insert(tx_hash.clone(), receipt.clone());
+            (StatusCode::OK, Json(serde_json::to_value(receipt).unwrap()))
+        }
+        Ok(ExecOutcome::Reverted { reason, fuel_used }) => {
+            let receipt = LocalReceipt {
+                tx_hash: format!("0x{tx_hash}"),
+                status: "reverted".to_string(),
+                block_height: height,
+                fuel_used,
+                deployed_contract: None,
+                output_hex: None,
+                revert_reason: Some(reason),
+                events: Vec::new(),
+            };
+            st.receipts.lock().unwrap().insert(tx_hash.clone(), receipt.clone());
+            (StatusCode::OK, Json(serde_json::to_value(receipt).unwrap()))
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e.to_string() }))),
+    }
+}
+
+async fn handle_code(
+    State(st): State<DevnetState>,
+    AxumPath(address): AxumPath<String>,
+) -> impl IntoResponse {
+    let Ok(addr) = FortAddress::parse_flexible(&address) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid address" })));
+    };
+    let w = st.world.lock().unwrap();
+    let code_hash = w.accounts.get(&addr.0).copied();
+    let code_size = code_hash.and_then(|h| w.code.get(&h).map(Vec::len));
+    (
+        StatusCode::OK,
+        Json(json!({
+            "address": addr.to_bech32m(),
+            "has_code": code_hash.is_some(),
+            "code_hash": code_hash.map(hex::encode),
+            "code_size": code_size,
+            "height": w.cheatcodes.block_height,
+        })),
+    )
+}
+
+async fn handle_receipt(
+    State(st): State<DevnetState>,
+    AxumPath(tx_hash): AxumPath<String>,
+) -> impl IntoResponse {
+    let clean = tx_hash.trim_start_matches("0x").to_ascii_lowercase();
+    let map = st.receipts.lock().unwrap();
+    match map.get(&clean) {
+        Some(r) => (StatusCode::OK, Json(serde_json::to_value(r).unwrap())),
+        None => (StatusCode::NOT_FOUND, Json(json!({ "error": "receipt not found" }))),
+    }
+}
+
+async fn handle_storage(
+    State(st): State<DevnetState>,
+    AxumPath((address, slot)): AxumPath<(String, String)>,
+) -> impl IntoResponse {
+    let Ok(addr) = FortAddress::parse_flexible(&address) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid address" })));
+    };
+    let Ok(slot_bytes) = hex::decode(slot.trim_start_matches("0x")) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid slot hex" })));
+    };
+    let mut key = [0u8; 32];
+    let n = slot_bytes.len().min(32);
+    key[..n].copy_from_slice(&slot_bytes[..n]);
+    let w = st.world.lock().unwrap();
+    let val = w.slots.get(&(addr.0, key)).copied().unwrap_or([0u8; 32]);
+    (StatusCode::OK, Json(json!({ "slot": hex::encode(key), "value": hex::encode(val) })))
+}
+
+async fn handle_nullifier(
+    State(st): State<DevnetState>,
+    AxumPath(hash): AxumPath<String>,
+) -> impl IntoResponse {
+    let Ok(bytes) = hex::decode(hash.trim_start_matches("0x")) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid nullifier hex" })));
+    };
+    let Ok(arr) = <[u8; 32]>::try_from(bytes.as_slice()) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "nullifier must be 32 bytes" })));
+    };
+    let spent = st.world.lock().unwrap().cheatcodes.spent_nullifiers.contains(&arr);
+    (StatusCode::OK, Json(json!({ "nullifier": hex::encode(arr), "spent": spent })))
+}
+
+async fn handle_json_rpc(State(st): State<DevnetState>, Json(req): Json<Value>) -> impl IntoResponse {
+    let id = req.get("id").cloned().unwrap_or(json!(1));
+    let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+    let params = req.get("params").cloned().unwrap_or(json!([]));
+
+    let result = match method {
+        "fort_chainId" | "eth_chainId" => Ok(json!(st.chain_id)),
+        "fort_blockNumber" | "eth_blockNumber" => {
+            Ok(json!(st.world.lock().unwrap().cheatcodes.block_height))
+        }
+        "fort_stateRoot" => {
+            Ok(json!(format!("0x{}", hex::encode(st.world.lock().unwrap().compute_state_root()))))
+        }
+        "fort_advanceEpoch" => {
+            let delta = params.as_array().and_then(|a| a.first()).and_then(|v| v.as_u64()).unwrap_or(1);
+            let mut w = st.world.lock().unwrap();
+            w.cheatcodes.epoch += delta;
+            let blocks = delta.saturating_mul(BLOCKS_PER_EPOCH);
+            w.cheatcodes.block_height += blocks;
+            w.cheatcodes.block_timestamp_ms += blocks.saturating_mul(MS_PER_BLOCK);
+            Ok(json!({ "epoch": w.cheatcodes.epoch, "height": w.cheatcodes.block_height }))
+        }
+        "fort_dealShielded" => {
+            let arr = params.as_array();
+            let acct_s = arr.and_then(|a| a.first()).and_then(|v| v.as_str()).unwrap_or("");
+            let amt = arr.and_then(|a| a.get(1)).and_then(|v| v.as_u64()).unwrap_or(0) as u128;
+            match FortAddress::parse_flexible(acct_s) {
+                Ok(addr) => {
+                    st.world.lock().unwrap().cheatcodes.shielded_balances.insert(addr.0, amt);
+                    Ok(json!({ "account": addr.to_bech32m(), "balance": amt.to_string() }))
+                }
+                Err(e) => Err(e.to_string()),
+            }
+        }
+        "anvil_nodeInfo" => Ok(json!({
+            "network": "fortitude",
+            "chainId": st.chain_id,
+            "currentBlockNumber": st.world.lock().unwrap().cheatcodes.block_height,
+        })),
+        _ => Err(format!("unsupported JSON-RPC method `{method}`")),
+    };
+
+    match result {
+        Ok(res) => Json(json!({ "jsonrpc": "2.0", "id": id, "result": res })),
+        Err(msg) => Json(json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": msg } })),
+    }
+}

@@ -1,0 +1,55 @@
+use super::{assert_symbolic_witness, symbolic_test};
+use foundry_test_utils::{forgetest_init, str};
+
+// Manticore-style multi-transaction state exploration: the bug requires a
+// setup transaction before the final assertion can fail.
+#[forgetest_init]
+fn manticore_multitx_state_machine(prj: _, cmd: _) {
+    prj.add_test(
+        "ManticoreMultiTx.t.sol",
+        r#"
+import "forge-std/Test.sol";
+
+contract ArmTarget {
+    bool public armed;
+
+    function arm(uint256 key) public {
+        if (key == 0xfeed) armed = true;
+    }
+}
+
+contract ManticoreMultiTx is Test {
+    ArmTarget target;
+
+    function setUp() public {
+        target = new ArmTarget();
+        targetContract(address(target));
+    }
+
+    /// forge-config: default.symbolic.invariant_depth = 2
+    function invariant_neverArmed() public view {
+        assert(!target.armed());
+    }
+}
+"#,
+    );
+
+    assert_symbolic_witness(cmd.args(symbolic_test("invariant_neverArmed"))).failure().stdout_eq(
+        str![[r#"
+...
+Failing tests:
+Encountered 1 failing test in test/ManticoreMultiTx.t.sol:ManticoreMultiTx
+[FAIL: panic: assertion failed (0x01)]
+	[Sequence] (original: 1, shrunk: 1)
+		[SENDER] [SENDER] calldata=arm(uint256) [ARGS]
+ invariant_neverArmed() ([METRICS])
+
+Encountered a total of 1 failing tests, 0 tests succeeded
+
+Tip: Run `forge test --symbolic --rerun` to retry only the 1 failed test
+
+[SEED] (use `--fuzz-seed` to reproduce)
+
+"#]],
+    );
+}

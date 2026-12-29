@@ -1,0 +1,31 @@
+[files]
+extend-exclude = [
+    ".git",
+    "target",
+    "testdata",
+    "Cargo.toml",
+    "Cargo.lock",
+    "*.json",
+    "*.js",
+    "*.css",
+    "*.html",
+    "**/tests/**",
+    "**/test/**",
+    "**/*_test.*",
+    "**/*_tests.*",
+    "crates/wallets/src/wallet_browser/app/assets/",
+    "**/CHANGELOG.md",
+]
+
+[default.extend-words]
+ser = "ser"
+ratatui = "ratatui"
+Caf = "Caf"
+froms = "froms"
+strat = "strat"
+ba = "ba"
+consts = "consts"
+Arguements = "Arguements"
+Lod = "Lod"
+# Substring of `[Rr]elease` regex patterns in per-crate `cliff.toml` files.
+elease = "elease"
