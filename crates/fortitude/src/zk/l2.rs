@@ -5,12 +5,14 @@
 //! - A preprocessed `Fip114L2Air` commitment (`FTL2DS01`, exact fixed 556-byte descriptor `<= 4,096 B`)
 //! - A deterministic 32-byte `verifier_id = SHA3-256("fort:fip114:l2:verifier:v1:" || desc)`
 //! - Deterministic `proof_weight = 1 << (log_rows - 8)` (`8 -> 1, 9 -> 2, 10 -> 4, 11 -> 8`)
-//! - Real zero-knowledge blinded Plonky3 FRI STARK proofs (`FTL2PF01`) using `HidingFriPcs`
-//!   (4 random blinding codewords) + `MerkleTreeHidingMmcs` (`LEAF_SALT = 4`, 124-bit per-leaf salts)
-//!   + portable RFC 8439 `ChaCha12Rng` with `122`-bit classical / `113`-bit Grover-adjusted
-//!   conjectured soundness (zero trusted setup, compiles cleanly to both native and `wasm32`!).
-//! - Cold sub-few-millisecond on-chain verification (`verify_fip114_l2_cold`) from a statement-bound
-//!   `FTL2ST01` envelope without rebuilding the circuit or storing source code on-chain.
+//! - Real zero-knowledge blinded Plonky3 FRI STARK proofs (`FTL2PF02`, domain-bound to
+//!   `(chain_id, contract_address)`) using `HidingFriPcs` (4 random blinding codewords) +
+//!   `MerkleTreeHidingMmcs` (`LEAF_SALT = 4`, 124-bit per-leaf salts) + portable RFC 8439
+//!   `ChaCha12Rng` with `>= 107.9` bits proven Johnson LDR / `>= 115` bits conjectured soundness
+//!   (`log_blowup = 4`, `num_queries = 52`, `batch_pow_bits = 20`, `ood_pow_bits = 12`, zero trusted
+//!   setup, compiles cleanly to both native and `wasm32`).
+//! - Cold sub-few-millisecond on-chain verification (`verify_fip114_l2_cold_v2`) from a
+//!   statement-bound `FTL2ST02` envelope without rebuilding the circuit or storing source code on-chain.
 
 use super::hash::{
     bytes32_to_koala_strict, hash_bytes_to_koala, koala_digest_to_bytes32, limbs5_pad8,

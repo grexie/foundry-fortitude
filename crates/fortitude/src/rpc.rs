@@ -14,15 +14,45 @@ use crate::{
     resolve_rpc_url,
 };
 use eyre::{Context, Result, bail};
-use reqwest::Client;
+use reqwest::{Client, redirect::Policy as RedirectPolicy};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    net::IpAddr,
     path::{Path, PathBuf},
     process::Command,
     time::Duration,
 };
 use url::Url;
+
+/// Canonical `FIP-100` (`fixed-fort-v1`) fee constants in atomic 10^-18 FORT units (`FOUNDRY-005`).
+pub const FIP100_DEPLOY_BASE_FEE: u128 = 250_000_000_000;
+pub const FIP100_DEPLOY_PER_BYTE_FEE: u128 = 1_000_000;
+pub const FIP100_CALL_BASE_FEE: u128 = 100_000_000_000;
+pub const FIP100_SIMPLE_CALL_FUEL: u64 = 100_000;
+pub const FORT_CALL_DEFAULT_GAS_LIMIT: u64 = 2_000_000;
+
+/// Computes the exact `FIP-100` (`fixed-fort-v1`) minimum deploy fee
+/// (`250B + 1M * effective_code_bytes`, adding 40 bytes for the `FORTDEP1` creator-init header
+/// when `creator_init` is active).
+#[inline]
+pub fn fip100_min_deploy_fee(code_bytes: usize, creator_init: bool) -> u128 {
+    let eff_bytes = code_bytes.saturating_add(if creator_init { 40 } else { 0 });
+    FIP100_DEPLOY_BASE_FEE
+        .saturating_add(FIP100_DEPLOY_PER_BYTE_FEE.saturating_mul(eff_bytes as u128))
+}
+
+/// Computes the exact `FIP-100` (`fixed-fort-v1`) minimum contract-call fee
+/// (`100B * max(fuel_limit, 100_000) / 100_000`).
+#[inline]
+pub fn fip100_min_call_fee(gas_limit: Option<u64>) -> u128 {
+    let eff_gas = gas_limit
+        .unwrap_or(FORT_CALL_DEFAULT_GAS_LIMIT)
+        .max(FIP100_SIMPLE_CALL_FUEL);
+    FIP100_CALL_BASE_FEE
+        .saturating_mul(u128::from(eff_gas))
+        .div_ceil(u128::from(FIP100_SIMPLE_CALL_FUEL))
+}
 
 /// HTTP client speaking the native Fortitude REST & JSON-RPC node API.
 #[derive(Clone, Debug)]
@@ -81,7 +111,8 @@ pub struct FortCodeInfo {
     pub height: u64,
 }
 
-/// Validates that an RPC URL uses `http://` or `https://` and cannot inject CLI flags.
+/// Validates that an RPC URL uses `http://` or `https://`, contains no embedded credentials,
+/// and cannot inject CLI flags.
 pub fn validate_rpc_url(raw: &str) -> Result<String> {
     let resolved = resolve_rpc_url(raw);
     let url = Url::parse(&resolved)
@@ -89,7 +120,34 @@ pub fn validate_rpc_url(raw: &str) -> Result<String> {
     if !matches!(url.scheme(), "http" | "https") {
         bail!("unsupported Fortitude RPC URL scheme `{}`: expected http or https", url.scheme());
     }
+    if !url.username().is_empty() || url.password().is_some() {
+        bail!("Fortitude RPC URL must not contain embedded userinfo credentials");
+    }
     Ok(resolved.trim_end_matches('/').to_string())
+}
+
+/// Returns `true` iff `raw_url` targets a local loopback host (`localhost`, `127.0.0.0/8`, `::1`).
+/// Used to restrict unauthenticated `simulation: true` Anvil fast-paths (`FOUNDRY-003`).
+pub fn is_loopback_url(raw_url: &str) -> bool {
+    let Ok(url) = Url::parse(raw_url.trim()) else {
+        return false;
+    };
+    match url.host_str() {
+        Some(h) if h.eq_ignore_ascii_case("localhost") => true,
+        Some(h) => h
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback()),
+        None => false,
+    }
+}
+
+fn hardened_http_client(timeout_secs: u64) -> Result<Client> {
+    Ok(Client::builder()
+        .timeout(Duration::from_secs(timeout_secs))
+        .redirect(RedirectPolicy::none())
+        .build()?)
 }
 
 /// Validates a 32-byte deploy salt hex string (64 hex chars, optional `0x` prefix).
@@ -117,7 +175,7 @@ fn sanitize_cli_path(path: &Path) -> String {
 impl FortitudeRpcClient {
     pub fn new(rpc_url_or_alias: &str) -> Result<Self> {
         let base_url = validate_rpc_url(rpc_url_or_alias)?;
-        let http = Client::builder().timeout(Duration::from_secs(30)).build()?;
+        let http = hardened_http_client(30)?;
         Ok(Self { base_url, http })
     }
 
@@ -531,6 +589,8 @@ pub fn encode_init_calldata(
 }
 
 /// Constructs validated CLI arguments for `fort deploy` matching `fort-cli`'s exact clap parser.
+/// Always passes constructor `init` calldata via a `0600` `--init-calldata-file` rather than
+/// raw hex in `argv` (`FOUNDRY-005`).
 #[allow(clippy::too_many_arguments)]
 pub fn build_fort_deploy_args(
     rpc_url: &str,
@@ -540,7 +600,7 @@ pub fn build_fort_deploy_args(
     chain_id: u64,
     storage: &str,
     creator_init: bool,
-    init_calldata: Option<&[u8]>,
+    init_calldata_file: Option<&Path>,
     deploy_salt: Option<&str>,
     gas_limit: Option<u64>,
     fee: Option<u128>,
@@ -563,15 +623,12 @@ pub fn build_fort_deploy_args(
         "--storage".to_string(),
         valid_storage.to_string(),
     ];
-    if creator_init || init_calldata.is_some() {
+    if creator_init || init_calldata_file.is_some() {
         args.push("--creator-init".to_string());
     }
-    if let Some(ic) = init_calldata {
-        if ic.len() < 4 || ic[..4] != [0, 0, 0, 0] {
-            bail!("init calldata must start with 4-byte FIP-4 init selector 0x00000000");
-        }
-        args.push("--init-calldata".to_string());
-        args.push(hex::encode(ic));
+    if let Some(init_file) = init_calldata_file {
+        args.push("--init-calldata-file".to_string());
+        args.push(sanitize_cli_path(init_file));
     }
     if let Some(salt) = deploy_salt {
         let valid_salt = validate_deploy_salt_hex(salt)?;
@@ -699,8 +756,15 @@ pub async fn deploy_fortitude_contract(req: FortDeployRequest) -> Result<FortDep
         });
     }
 
-    // Fast path ONLY for local `anvil --network fortitude` simulation devnet (`status.simulation == true`).
+    // Fast path ONLY for local loopback `anvil --network fortitude` simulation devnet
+    // (`status.simulation == true` AND `is_loopback_url(&rpc_url)`, `FOUNDRY-003`).
     if status.as_ref().is_some_and(|s| s.simulation) {
+        if !is_loopback_url(&rpc_url) {
+            bail!(
+                "refusing unauthenticated `simulation: true` deploy fast-path on non-loopback RPC \
+                 `{rpc_url}` (potential RPC simulation spoofing)"
+            );
+        }
         let local_url = format!("{}/deploy", rpc_url.trim_end_matches('/'));
         let mut body = json!({
             "wasm_hex": hex::encode(&req.contract.component_wasm),
@@ -712,7 +776,8 @@ pub async fn deploy_fortitude_contract(req: FortDeployRequest) -> Result<FortDep
         if let Some(ref salt) = req.deploy_salt {
             body["salt_hex"] = json!(validate_deploy_salt_hex(salt)?);
         }
-        let resp = Client::new().post(&local_url).json(&body).send().await?;
+        let http = hardened_http_client(30)?;
+        let resp = http.post(&local_url).json(&body).send().await?;
         let http_status = resp.status();
         let val: Value = resp.json().await?;
         if !http_status.is_success() {
@@ -739,17 +804,32 @@ pub async fn deploy_fortitude_contract(req: FortDeployRequest) -> Result<FortDep
     let wallet_arg = resolve_wallet_arg(req.wallet.as_deref())?;
     let wallet_path = resolve_wallet_path(&req.project_root, &wallet_arg);
 
-    let fee_needed = req.fee.unwrap_or(50_000_000);
+    let effective_creator_init = req.creator_init || init_calldata.is_some();
+    let effective_fee = req.fee.unwrap_or_else(|| {
+        fip100_min_deploy_fee(req.contract.component_wasm.len(), effective_creator_init)
+    });
     let leaf_index = match req.leaf_index.or_else(|| {
         std::env::var("FORT_LEAF_INDEX").ok().and_then(|s| s.trim().parse::<u64>().ok())
     }) {
         Some(idx) => idx,
-        None => discover_spendable_leaf_index(&fort, &wallet_path, &rpc_url, chain_id, fee_needed)?,
+        None => {
+            discover_spendable_leaf_index(&fort, &wallet_path, &rpc_url, chain_id, effective_fee)?
+        }
     };
 
     let tmp = tempfile::tempdir()?;
     let wasm_path = tmp.path().join(format!("{}.wasm", req.contract.contract_name));
     std::fs::write(&wasm_path, &req.contract.component_wasm)?;
+    let init_calldata_file = if let Some(ref ic) = init_calldata {
+        if ic.len() < 4 || ic[..4] != [0, 0, 0, 0] {
+            bail!("init calldata must start with 4-byte FIP-4 init selector 0x00000000");
+        }
+        let p = tmp.path().join("init_calldata.bin");
+        write_restricted_file(&p, ic)?;
+        Some(p)
+    } else {
+        None
+    };
     let circuits_path = if let Some(ref circuits) = req.contract.circuits {
         let p = tmp.path().join(format!("{}.circuits.json", req.contract.contract_name));
         std::fs::write(&p, serde_json::to_vec_pretty(circuits)?)?;
@@ -766,10 +846,10 @@ pub async fn deploy_fortitude_contract(req: FortDeployRequest) -> Result<FortDep
         chain_id,
         valid_storage,
         req.creator_init,
-        init_calldata.as_deref(),
+        init_calldata_file.as_deref(),
         req.deploy_salt.as_deref(),
         req.gas_limit,
-        req.fee,
+        Some(effective_fee),
         circuits_path.as_deref(),
     )?;
 
@@ -827,15 +907,26 @@ pub async fn cast_send_fortitude(
     let client = FortitudeRpcClient::new(&resolved_rpc)?;
     let status = client.status().await.ok();
 
-    // Fast path ONLY for local `anvil --network fortitude` simulation devnet (`status.simulation == true`).
+    // Fast path ONLY for local loopback `anvil --network fortitude` simulation devnet
+    // (`status.simulation == true` AND `is_loopback_url(&resolved_rpc)`, `FOUNDRY-003`).
     if status.as_ref().is_some_and(|s| s.simulation) {
+        if !is_loopback_url(&resolved_rpc) {
+            bail!(
+                "refusing unauthenticated `simulation: true` tx fast-path on non-loopback RPC \
+                 `{resolved_rpc}` (potential RPC simulation spoofing)"
+            );
+        }
         let local_url = format!("{}/tx", resolved_rpc.trim_end_matches('/'));
-        let body = json!({
+        let mut body = json!({
             "to": canonical_to,
             "data_hex": hex::encode(&payload),
-            "caller_tag_hex": wallet.unwrap_or(""),
         });
-        let resp = Client::new().post(&local_url).json(&body).send().await?;
+        // Never transmit raw `--wallet` filesystem paths; only forward explicit `fort1`/`0x` addresses.
+        if let Some(caller_addr) = wallet.and_then(|w| FortAddress::parse_contract_address(w).ok()) {
+            body["caller_tag_hex"] = json!(caller_addr.to_bech32m());
+        }
+        let http = hardened_http_client(30)?;
+        let resp = http.post(&local_url).json(&body).send().await?;
         let http_status = resp.status();
         let val: Value = resp.json().await?;
         if !http_status.is_success() {
@@ -856,12 +947,13 @@ pub async fn cast_send_fortitude(
         .filter(|&id| id != 0)
         .unwrap_or(MARANAIA_CHAIN_ID);
 
+    let effective_fee = fip100_min_call_fee(gas_limit);
     let resolved_leaf = match leaf_index.or_else(|| {
         std::env::var("FORT_LEAF_INDEX").ok().and_then(|s| s.trim().parse::<u64>().ok())
     }) {
         Some(idx) => idx,
         None => {
-            discover_spendable_leaf_index(&fort, &wallet_path, &resolved_rpc, chain_id, 20_000_000)?
+            discover_spendable_leaf_index(&fort, &wallet_path, &resolved_rpc, chain_id, effective_fee)?
         }
     };
 
@@ -877,7 +969,7 @@ pub async fn cast_send_fortitude(
         &payload_file,
         0,
         scoped,
-        None,
+        Some(effective_fee),
         gas_limit,
         Some(chain_id),
     )?;
@@ -1030,16 +1122,16 @@ mod tests {
         let contract_addr = FortAddress([0x55u8; 32]).to_bech32m();
         let deploy_args = build_fort_deploy_args(
             "https://rpc.testnet-maranaia.fortitude.grexie.com",
-            Path::new("/tmp/deployer.json"),
+            Path::new("/tmp/wallet.json"),
             Path::new("/tmp/Counter.wasm"),
             7,
             4314,
             "slots",
             true,
-            Some(&[0, 0, 0, 0, 42, 0, 0, 0]),
+            Some(Path::new("/tmp/init_calldata.bin")),
             Some(&"11".repeat(32)),
             Some(5_000_000),
-            Some(50_000_000),
+            Some(300_000_000_000),
             None,
         )
         .unwrap();
@@ -1047,6 +1139,8 @@ mod tests {
         assert!(deploy_args.windows(2).any(|w| w == ["--leaf-index", "7"]));
         assert!(deploy_args.windows(2).any(|w| w == ["--storage", "slots"]));
         assert!(deploy_args.contains(&"--creator-init".to_string()));
+        assert!(deploy_args.windows(2).any(|w| w == ["--init-calldata-file", "/tmp/init_calldata.bin"]));
+        assert!(!deploy_args.contains(&"--init-calldata".to_string()));
 
         let call_args = build_fort_call_args(
             "https://rpc.testnet-maranaia.fortitude.grexie.com",

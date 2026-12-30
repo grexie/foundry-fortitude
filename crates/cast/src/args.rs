@@ -1119,8 +1119,9 @@ pub async fn run_command(args: CastArgs) -> Result<()> {
                         u.contains("fortitude") || u.eq_ignore_ascii_case("maranaia")
                     });
                 if is_fort {
+                    let chain_id = config.as_ref().and_then(|c| c.chain.map(|ch| ch.id()));
                     let url = rpc_url_opt
-                        .unwrap_or_else(|| foundry_fortitude::MARANAIA_RPC_URL.to_string());
+                        .unwrap_or_else(|| foundry_fortitude::default_rpc_url_for_chain_id(chain_id).to_string());
                     let client = foundry_fortitude::rpc::FortitudeRpcClient::new(&url)?;
                     let receipt = client.get_receipt(&tx_hash).await?;
                     if let Some(f) = field {

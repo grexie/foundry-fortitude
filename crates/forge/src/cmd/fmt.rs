@@ -190,9 +190,9 @@ impl FmtArgs {
             }
         };
 
+        let mut forlica_changed = false;
         #[cfg(feature = "fortitude")]
         {
-            let mut forlica_changed = false;
             for path in &forlica_files {
                 let original = fs::read_to_string(path)?;
                 let formatted =
@@ -370,7 +370,7 @@ impl FmtArgs {
                     let _ = stdout.write_all(output.as_bytes());
                 }
             }
-            if self.check && outputs.iter().any(|(_, changed)| *changed) {
+            if self.check && (forlica_changed || outputs.iter().any(|(_, changed)| *changed)) {
                 std::process::exit(1);
             }
 

@@ -33,6 +33,11 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+/// Unified Protocol & Release identity for Anvil banner and `/status` (`Codex FOUNDRY-01`).
+pub const ANVIL_PROTOCOL_VERSION: u32 = 17;
+pub const ANVIL_VERSION: &str = "0.9.0";
+pub const ANVIL_MIN_SDK_VERSION: &str = "0.9.0";
+
 /// Base units per 1 FORT (`10^18`, matching Fortitude's 18-decimal native currency).
 pub const FORT_BASE_UNITS_PER_FORT: u128 = 1_000_000_000_000_000_000;
 
@@ -113,6 +118,7 @@ pub fn build_fortitude_anvil_router(
     let vm = FortitudeVm::new()?;
     let mut world = WorldState::new();
     world.chain_id = cfg.chain_id;
+    world.genesis_hash = crate::default_genesis_hash(cfg.chain_id);
     let dev_accounts = derive_dev_accounts(cfg.accounts.max(1));
     let initial_base_units = (cfg.balance as u128).saturating_mul(FORT_BASE_UNITS_PER_FORT);
     for acct in &dev_accounts {
@@ -147,6 +153,63 @@ pub fn build_fortitude_anvil_router(
     Ok((app, world_arc, dev_accounts))
 }
 
+/// Formats the startup banner lines using the shared [`ANVIL_PROTOCOL_VERSION`] and
+/// [`ANVIL_VERSION`] capability declaration (`Codex FOUNDRY-01`).
+pub fn anvil_banner_lines(
+    cfg: &FortAnvilConfig,
+    dev_accounts: &[FortAddress],
+    bound: SocketAddr,
+) -> Vec<String> {
+    let mut lines = vec![
+        String::new(),
+        "                             _   _".to_string(),
+        "                            (_) | |".to_string(),
+        "      __ _   _ __   __   __  _  | |  (Fortitude WASI Preview 2)".to_string(),
+        "     / _` | | '_ \\  \\ \\ / / | | | |".to_string(),
+        "    | (_| | | | | |  \\ V /  | | | |".to_string(),
+        "     \\__,_| |_| |_|   \\_/   |_| |_|".to_string(),
+        String::new(),
+        format!("    Version:    v{}", ANVIL_VERSION),
+        format!("    Chain ID:   {} (Fortitude Local Simulation Devnet)", cfg.chain_id),
+        format!(
+            "    Protocol:   V{} (WASI Preview 2 / FIP-4 / FIP-114 / FIP-115 / FIP-117 Deferred / FIP-118 ML-KEM-1024)",
+            ANVIL_PROTOCOL_VERSION
+        ),
+        "    Mode:       simulation=true (instant local progress; no BFT quorum certificates)".to_string(),
+        format!("    Available Shielded Dev Accounts ({} FORT each):", cfg.balance),
+    ];
+    for (i, a) in dev_accounts.iter().enumerate() {
+        lines.push(format!("    ({i}) {} (tag32: {})", a.to_bech32m(), a.to_hex_prefixed()));
+    }
+    lines.push(format!("\nListening on http://{bound}"));
+    lines
+}
+
+/// Builds the canonical `/status` JSON payload using the shared [`ANVIL_PROTOCOL_VERSION`] and
+/// [`ANVIL_VERSION`] capability declaration (`Codex FOUNDRY-01`).
+pub fn anvil_status_json(chain_id: u64, w: &WorldState) -> Value {
+    let root = hex::encode(w.compute_state_root());
+    json!({
+        "network": "fortitude",
+        "chain_id": chain_id,
+        "genesis_hash": hex::encode(w.genesis_hash),
+        "simulation": true,
+        "consensus_mode": "local_simulation",
+        "finality_verified": false,
+        "simulation_notice": "Local Anvil devnet simulates instant progress without BFT quorum certificates; use an isolated `fort node` cluster for finality/settlement tests.",
+        "height": w.cheatcodes.block_height,
+        "finalized_height": w.cheatcodes.block_height,
+        "epoch": w.cheatcodes.epoch,
+        "timestamp_ms": w.cheatcodes.block_timestamp_ms,
+        "state_root": root,
+        "protocol_version": ANVIL_PROTOCOL_VERSION,
+        "version": ANVIL_VERSION,
+        "min_sdk_version": ANVIL_MIN_SDK_VERSION,
+        "shielded_digest_version": 2,
+        "pending_deferred": w.deferred_executions.len(),
+    })
+}
+
 /// Runs the local Fortitude Anvil server until Ctrl-C / shutdown signal.
 pub async fn run_fortitude_anvil(cfg: FortAnvilConfig) -> Result<()> {
     let (app, _world, dev_accounts) = build_fortitude_anvil_router(&cfg)?;
@@ -156,20 +219,9 @@ pub async fn run_fortitude_anvil(cfg: FortAnvilConfig) -> Result<()> {
     let bound = listener.local_addr()?;
 
     if !cfg.silent {
-        println!("\n                             _   _");
-        println!("                            (_) | |");
-        println!("      __ _   _ __   __   __  _  | |  (Fortitude WASI Preview 2)");
-        println!("     / _` | | '_ \\  \\ \\ / / | | | |");
-        println!("    | (_| | | | | |  \\ V /  | | | |");
-        println!("     \\__,_| |_| |_|   \\_/   |_| |_|\n");
-        println!("    Chain ID:   {} (Fortitude Local Simulation Devnet)", cfg.chain_id);
-        println!("    Protocol:   V15 (WASI Preview 2 / FIP-4 / FIP-114 / FIP-115 / FIP-117 Deferred)");
-        println!("    Mode:       simulation=true (instant local progress; no BFT quorum certificates)");
-        println!("    Available Shielded Dev Accounts ({} FORT each):", cfg.balance);
-        for (i, a) in dev_accounts.iter().enumerate() {
-            println!("    ({i}) {} (tag32: {})", a.to_bech32m(), a.to_hex_prefixed());
+        for line in anvil_banner_lines(&cfg, &dev_accounts, bound) {
+            println!("{line}");
         }
-        println!("\nListening on http://{bound}");
     }
 
     axum::serve(listener, app)
@@ -181,30 +233,12 @@ pub async fn run_fortitude_anvil(cfg: FortAnvilConfig) -> Result<()> {
 }
 
 async fn handle_healthz() -> impl IntoResponse {
-    Json(json!({ "status": "ok", "network": "fortitude", "simulation": true }))
+    Json(json!({ "status": "ok", "network": "fortitude", "version": ANVIL_VERSION, "simulation": true }))
 }
 
 async fn handle_status(State(st): State<DevnetState>) -> impl IntoResponse {
     let w = st.world.lock().unwrap();
-    let root = hex::encode(w.compute_state_root());
-    Json(json!({
-        "network": "fortitude",
-        "chain_id": st.chain_id,
-        "simulation": true,
-        "consensus_mode": "local_simulation",
-        "finality_verified": false,
-        "simulation_notice": "Local Anvil devnet simulates instant progress without BFT quorum certificates; use an isolated `fort node` cluster for finality/settlement tests.",
-        "height": w.cheatcodes.block_height,
-        "finalized_height": w.cheatcodes.block_height,
-        "epoch": w.cheatcodes.epoch,
-        "timestamp_ms": w.cheatcodes.block_timestamp_ms,
-        "state_root": root,
-        "protocol_version": 16,
-        "version": "0.8.9-anvil",
-        "min_sdk_version": "0.8.9",
-        "shielded_digest_version": 2,
-        "pending_deferred": w.deferred_executions.len(),
-    }))
+    Json(anvil_status_json(st.chain_id, &w))
 }
 
 async fn handle_call(State(st): State<DevnetState>, Json(v): Json<Value>) -> impl IntoResponse {
@@ -224,14 +258,21 @@ async fn handle_call(State(st): State<DevnetState>, Json(v): Json<Value>) -> imp
             Json(json!({ "error": format!("calldata exceeds {MAX_DELEGATE_PAYLOAD_BYTES} bytes") })),
         );
     }
-    let caller_tag = v
+    let caller_tag = match v
         .get("caller_tag_hex")
         .or_else(|| v.get("caller_tag"))
         .and_then(|x| x.as_str())
+        .map(str::trim)
         .filter(|s| !s.is_empty())
-        .and_then(|s| FortAddress::parse_contract_address(s).ok())
-        .map(|a| a.0)
-        .unwrap_or([0u8; 32]);
+    {
+        Some(s) => match FortAddress::parse_contract_address(s) {
+            Ok(a) => a.0,
+            Err(_) => {
+                return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid `caller_tag_hex`" })));
+            }
+        },
+        None => [0u8; 32],
+    };
 
     // Execute read-only against a cloned snapshot so `/call` never mutates devnet state.
     let snapshot = Arc::new(Mutex::new(st.world.lock().unwrap().clone()));
@@ -303,54 +344,114 @@ async fn handle_deploy(State(st): State<DevnetState>, Json(v): Json<Value>) -> i
             })),
         );
     }
-    let creator = v
+    let creator = match v
         .get("caller_tag_hex")
         .and_then(|x| x.as_str())
+        .map(str::trim)
         .filter(|s| !s.is_empty())
-        .and_then(|s| FortAddress::parse_contract_address(s).ok())
-        .map(|a| a.0)
-        .unwrap_or(st.dev_accounts[0].0);
+    {
+        Some(s) => match FortAddress::parse_contract_address(s) {
+            Ok(a) => a.0,
+            Err(_) => {
+                return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid `caller_tag_hex`" })));
+            }
+        },
+        None => st.dev_accounts[0].0,
+    };
 
-    let salt = v
+    let explicit_salt = match v
         .get("salt_hex")
         .and_then(|x| x.as_str())
+        .map(str::trim)
         .filter(|s| !s.is_empty())
-        .and_then(|s| hex::decode(s.trim_start_matches("0x")).ok())
-        .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
-        .unwrap_or_else(|| {
-            let mut w = st.world.lock().unwrap();
-            w.deploy_nonce += 1;
-            let mut s = [0u8; 32];
-            s[..8].copy_from_slice(&w.deploy_nonce.to_le_bytes());
-            s
-        });
+    {
+        Some(s) => {
+            let clean = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+            let Ok(bytes) = hex::decode(clean) else {
+                return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid `salt_hex`" })));
+            };
+            let Ok(arr) = <[u8; 32]>::try_from(bytes.as_slice()) else {
+                return (StatusCode::BAD_REQUEST, Json(json!({ "error": "`salt_hex` must be exactly 32 bytes" })));
+            };
+            Some(arr)
+        }
+        None => None,
+    };
 
-    let init_payload = v
+    let init_payload = match v
         .get("init_calldata_hex")
         .and_then(|x| x.as_str())
+        .map(str::trim)
         .filter(|s| !s.is_empty())
-        .and_then(|s| hex::decode(s.trim_start_matches("0x")).ok());
-    if let Some(ref p) = init_payload
-        && p.len() > MAX_DELEGATE_PAYLOAD_BYTES
     {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": format!("init_calldata exceeds {MAX_DELEGATE_PAYLOAD_BYTES} bytes") })),
-        );
-    }
+        Some(s) => {
+            let clean = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+            let Ok(bytes) = hex::decode(clean) else {
+                return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid `init_calldata_hex`" })));
+            };
+            if bytes.len() > MAX_DELEGATE_PAYLOAD_BYTES {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": format!("init_calldata exceeds {MAX_DELEGATE_PAYLOAD_BYTES} bytes") })),
+                );
+            }
+            if bytes.len() < 4 || bytes[..4] != crate::crypto::INIT_SELECTOR {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "init_calldata must start with 4-byte FIP-4 init selector 0x00000000" })),
+                );
+            }
+            Some(bytes)
+        }
+        None => None,
+    };
+    let creator_init = v.get("creator_init").and_then(|x| x.as_bool()).unwrap_or(false);
+
+    // Advance block and run Phase 0 deferred executions before deploying, then snapshot so init
+    // revert rolls back deployed bytecode & state atomically (FOUNDRY-004, FOUNDRY-007).
+    let height = {
+        let mut w = st.world.lock().unwrap();
+        w.cheatcodes.block_height += 1;
+        w.cheatcodes.block_timestamp_ms += MS_PER_BLOCK;
+        w.cheatcodes.block_height
+    };
+    let _ = st.vm.process_due_deferred(st.world.clone()).await;
+
+    let pre_deploy_snap = st.world.lock().unwrap().clone();
+    let salt = explicit_salt.unwrap_or_else(|| {
+        let mut w = st.world.lock().unwrap();
+        w.deploy_nonce += 1;
+        let mut s = [0u8; 32];
+        s[..8].copy_from_slice(&w.deploy_nonce.to_le_bytes());
+        s
+    });
 
     match st
         .vm
-        .deploy_contract(st.world.clone(), creator, salt, wasm, init_payload, DEFAULT_TEST_FUEL)
+        .deploy_contract_with_creator_init(
+            st.world.clone(),
+            creator,
+            salt,
+            wasm,
+            init_payload,
+            creator_init,
+            DEFAULT_TEST_FUEL,
+        )
         .await
     {
         Ok((addr, code_hash, init_out)) => {
-            let height = {
-                let mut w = st.world.lock().unwrap();
-                w.cheatcodes.block_height += 1;
-                w.cheatcodes.block_timestamp_ms += MS_PER_BLOCK;
-                w.cheatcodes.block_height
-            };
+            if let Some(ExecOutcome::Reverted { reason, .. }) = init_out {
+                *st.world.lock().unwrap() = pre_deploy_snap;
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "error": format!("constructor init reverted: {reason}"),
+                        "status": "reverted",
+                        "revert_reason": reason,
+                        "simulation": true,
+                    })),
+                );
+            }
             let tx_hash_bytes: [u8; 32] = Sha3_256::new()
                 .chain_update(b"LOCAL_DEPLOY_TX")
                 .chain_update(addr.0)
@@ -359,10 +460,8 @@ async fn handle_deploy(State(st): State<DevnetState>, Json(v): Json<Value>) -> i
                 .into();
             let tx_hash = hex::encode(tx_hash_bytes);
             let (status, fuel_used, revert_reason) = match init_out {
-                Some(ExecOutcome::Reverted { reason, fuel_used }) => {
-                    ("reverted".to_string(), fuel_used, Some(reason))
-                }
                 Some(ExecOutcome::Success { fuel_used, .. }) => ("success".to_string(), fuel_used, None),
+                Some(ExecOutcome::Reverted { .. }) => unreachable!(),
                 None => ("success".to_string(), 0, None),
             };
             let receipt = LocalReceipt {
@@ -389,7 +488,10 @@ async fn handle_deploy(State(st): State<DevnetState>, Json(v): Json<Value>) -> i
                 })),
             )
         }
-        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() }))),
+        Err(e) => {
+            *st.world.lock().unwrap() = pre_deploy_snap;
+            (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() })))
+        }
     }
 }
 
@@ -410,14 +512,40 @@ async fn handle_tx(State(st): State<DevnetState>, Json(v): Json<Value>) -> impl 
             Json(json!({ "error": format!("calldata exceeds {MAX_DELEGATE_PAYLOAD_BYTES} bytes") })),
         );
     }
-    let caller_tag = v
+    let caller_tag = match v
         .get("caller_tag_hex")
         .and_then(|x| x.as_str())
+        .map(str::trim)
         .filter(|s| !s.is_empty())
-        .and_then(|s| FortAddress::parse_contract_address(s).ok())
-        .map(|a| a.0)
-        .unwrap_or(st.dev_accounts[0].0);
+    {
+        Some(s) => match FortAddress::parse_contract_address(s) {
+            Ok(a) => a.0,
+            Err(_) => {
+                return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid `caller_tag_hex`" })));
+            }
+        },
+        None => st.dev_accounts[0].0,
+    };
 
+    // Phase 0: Advance block and execute due deferred timers BEFORE user tx (`FOUNDRY-004`).
+    let height = {
+        let mut w = st.world.lock().unwrap();
+        w.cheatcodes.block_height += 1;
+        w.cheatcodes.block_timestamp_ms += MS_PER_BLOCK;
+        w.cheatcodes.block_height
+    };
+    let _ = st.vm.process_due_deferred(st.world.clone()).await;
+
+    let tx_hash_bytes: [u8; 32] = Sha3_256::new()
+        .chain_update(b"LOCAL_CALL_TX")
+        .chain_update(to.0)
+        .chain_update(&payload)
+        .chain_update(height.to_le_bytes())
+        .finalize()
+        .into();
+    let tx_hash = hex::encode(tx_hash_bytes);
+
+    st.world.lock().unwrap().tx_hash = tx_hash_bytes;
     let outcome = st
         .vm
         .execute_call(
@@ -434,22 +562,7 @@ async fn handle_tx(State(st): State<DevnetState>, Json(v): Json<Value>) -> impl 
             DEFAULT_TEST_FUEL,
         )
         .await;
-
-    let height = {
-        let mut w = st.world.lock().unwrap();
-        w.cheatcodes.block_height += 1;
-        w.cheatcodes.block_timestamp_ms += MS_PER_BLOCK;
-        w.cheatcodes.block_height
-    };
-    let _ = st.vm.process_due_deferred(st.world.clone()).await;
-    let tx_hash_bytes: [u8; 32] = Sha3_256::new()
-        .chain_update(b"LOCAL_CALL_TX")
-        .chain_update(to.0)
-        .chain_update(&payload)
-        .chain_update(height.to_le_bytes())
-        .finalize()
-        .into();
-    let tx_hash = hex::encode(tx_hash_bytes);
+    st.world.lock().unwrap().tx_hash = [0u8; 32];
 
     match outcome {
         Ok(ExecOutcome::Success { output, fuel_used, events }) => {
@@ -550,8 +663,17 @@ async fn handle_storage(
         return (StatusCode::BAD_REQUEST, Json(json!({ "error": "slot must be exactly 32 bytes" })));
     };
     let w = st.world.lock().unwrap();
-    let val = w.slots.get(&(addr.0, key)).copied().unwrap_or([0u8; 32]);
-    (StatusCode::OK, Json(json!({ "slot": hex::encode(key), "value": hex::encode(val) })))
+    let val_opt = w.slots.get(&(addr.0, key)).copied();
+    let height = w.cheatcodes.block_height;
+    let state_root = hex::encode(w.compute_state_root());
+    (
+        StatusCode::OK,
+        Json(json!({
+            "value_hex": val_opt.map(hex::encode),
+            "height": height,
+            "state_root": state_root,
+        })),
+    )
 }
 
 async fn handle_nullifier(

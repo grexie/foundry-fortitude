@@ -103,6 +103,10 @@ pub struct CheatcodeState {
     pub block_height: u64,
     /// Current deterministic block timestamp (ms since Unix epoch).
     pub block_timestamp_ms: u64,
+    /// Optional Foundry test harness contract address set exclusively by `runner.rs` so top-level
+    /// calls from `test_harness_addr` (`depth == 0`) into a contract-under-test promote that target
+    /// to `SlotJournal::root_contract` (mirroring an EOA tx while preserving nested `MONETARY-008`).
+    pub test_harness_addr: Option<[u8; 32]>,
 }
 
 impl CheatcodeState {

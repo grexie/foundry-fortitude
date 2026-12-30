@@ -532,7 +532,7 @@ pub const MODERATO_RPC_URL: &str = "https://rpc.mpp.moderato.tempo.xyz";
 pub const FORTITUDE_MARANAIA_RPC_URL: &str = "https://rpc.testnet-maranaia.fortitude.grexie.com";
 
 /// Fortitude mainnet RPC endpoint (Chain 4134).
-pub const FORTITUDE_MAINNET_RPC_URL: &str = "https://rpc.fortitude.grexie.com";
+pub const FORTITUDE_MAINNET_RPC_URL: &str = "https://rpc.mainnet.fortitude.grexie.com";
 
 /// Returns the URL for a built-in RPC alias, if one exists.
 ///

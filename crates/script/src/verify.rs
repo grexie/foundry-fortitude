@@ -259,6 +259,8 @@ impl VerifyBundle {
             network: None,
             #[cfg(feature = "fortitude")]
             fortitude_storage: None,
+            #[cfg(feature = "fortitude")]
+            skip_onchain_check: false,
         };
 
         Some(verify)
@@ -408,6 +410,8 @@ async fn external_job(
         network: None,
         #[cfg(feature = "fortitude")]
         fortitude_storage: None,
+        #[cfg(feature = "fortitude")]
+        skip_onchain_check: false,
     };
     Ok(VerificationJob::External(args, Box::new(context)))
 }

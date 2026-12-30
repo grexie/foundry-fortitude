@@ -19,7 +19,7 @@ crates/fortitude (`foundry-fortitude` + `forlica-foundry-adapter`)
 ## Quickstart
 
 ```bash
-# Install Fortitude v0.8.7+ (`fort` and `forc`), then build this fork:
+# Install Fortitude v0.9.0+ (`fort` and `forc`), then build this fork:
 cargo install --path crates/fortitude --bin forlica-foundry-adapter
 cargo install --path crates/forge --bin forge
 cargo install --path crates/cast --bin cast
@@ -83,9 +83,9 @@ cast receipt 0x<tx-hash> --network fortitude --rpc-url maranaia
 
 `anvil --network fortitude` runs an **in-process local simulation devnet**, not a full consensus validator network:
 
-- `GET /status` and `anvil_nodeInfo` explicitly return `"simulation": true`, `"consensus_mode": "local_simulation"`, and `"finality_verified": false`.
+- `GET /status` and `anvil_nodeInfo` explicitly return `"simulation": true`, `"consensus_mode": "local_simulation"`, and `"finality_verified": false` (advertising Protocol `V17`, version `0.9.0`).
 - `finalized_height` in local Anvil represents the simulated local block height only — **do not treat local Anvil `/status` responses as BFT/consensus finality guarantees**.
-- The local VM enforces production NIST FIPS 204/205 ML-DSA-65 / ML-DSA-87 / SLH-DSA verification, KoalaBear Poseidon2 hashing, Plonky3 FRI STARK verification, FIP-115 custody state-machine invariants, and EIP-2200/2929/3529 warm/cold storage gas schedules.
+- The local VM enforces production NIST FIPS 204/205 ML-DSA-65 / ML-DSA-87 / SLH-DSA verification, FIPS 203 ML-KEM-1024 (`FIP-118`, `forts3:`, `1,569`-byte custody envelopes), KoalaBear Poseidon2 hashing, Plonky3 FRI STARK verification (`FTL2ST02`/`FTL2PF02` & Mode B v2 context), `FIP-115` custody state-machine invariants, `FIP-117` deferred execution (`DEFERRED-001` Option 1 custody burn/refund), and EIP-2200/2929/3529 warm/cold storage gas schedules.
 
 ## External Compiler Protocol (`wasm32-wasip2`)
 
@@ -102,6 +102,7 @@ Available to Forlica test contracts via `lib/fort-std/src/Test.for` (intercepted
 - `vm.prankCallerTag(tag32 tag)` / `vm.startPrankCallerTag(tag32 tag)` / `vm.stopPrankCallerTag()` *(low-level single-contract raw override)*
 - `vm.expectNullifierSpent(bytes32 nullifier)` / `vm.spendNullifier(bytes32 nullifier)` / `vm.isNullifierSpent(bytes32)`
 - `vm.advanceEpoch(uint64 epochs)` / `vm.currentEpoch()` / `vm.warp(uint64 ms)` / `vm.roll(uint64 height)`
+- `vm.processDeferred()` / `vm.pendingDeferredCount()` *(Phase 0 `FIP-117` deferred execution control)*
 - `vm.expectShieldedDeposit(uint256 amount)` / `vm.attachShieldedValue(uint256 amount)`
 - `vm.sponsorGas(tag32 sponsor)` / `vm.activeGasSponsor()`
 - `vm.expectStateRoot(bytes32 expectedRoot)` / `vm.stateRoot()`

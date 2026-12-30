@@ -196,6 +196,13 @@ impl SendTxArgs {
                 .as_ref()
                 .map(|c| c.root.clone())
                 .unwrap_or_else(|| PathBuf::from("."));
+            let chain_id = self
+                .send_tx
+                .eth
+                .etherscan
+                .chain
+                .map(|c| c.id())
+                .or_else(|| config.as_ref().and_then(|c| c.chain.map(|ch| ch.id())));
             let rpc_url = self
                 .send_tx
                 .eth
@@ -205,7 +212,7 @@ impl SendTxArgs {
                 .flatten()
                 .map(|u| u.into_owned())
                 .or_else(|| config.as_ref().and_then(|c| c.get_rpc_url().and_then(|u| u.ok())).map(|u| u.into_owned()))
-                .unwrap_or_else(|| foundry_fortitude::MARANAIA_RPC_URL.to_string());
+                .unwrap_or_else(|| foundry_fortitude::default_rpc_url_for_chain_id(chain_id).to_string());
             let sig_or_data = self.data.as_deref().or(self.sig.as_deref());
             let out = foundry_fortitude::rpc::cast_send_fortitude(
                 &root,

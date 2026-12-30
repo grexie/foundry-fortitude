@@ -40,10 +40,33 @@ pub const MAINNET_RPC_URL: &str = "https://rpc.mainnet.fortitude.grexie.com";
 /// Default Fortscan explorer & verification API base URL.
 pub const DEFAULT_FORTSCAN_URL: &str = "https://fortscan.grexie.com";
 
+/// Canonical Maranaia Testnet (`v0.8.10`+) genesis hash (`Chain 4314`).
+pub const MARANAIA_GENESIS_HASH_HEX: &str =
+    "d3ea96d20030ba39d0af8a32b6e37ed7feca0c63b565992120583c6669002aad";
+
+/// Computes the deterministic fallback genesis hash for `chain_id` (`fort:genesis:v1: || chain_id`),
+/// matching `fort-node::types::default_genesis_hash`.
+#[inline]
+pub fn default_genesis_hash(chain_id: u64) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(24);
+    buf.extend_from_slice(b"fort:genesis:v1:");
+    buf.extend_from_slice(&chain_id.to_le_bytes());
+    crypto::sha3_256(&buf)
+}
+
 /// Returns `true` if `chain_id` belongs to a known Fortitude network (Maranaia or Mainnet).
 #[inline]
 pub const fn is_fortitude_chain_id(chain_id: u64) -> bool {
     matches!(chain_id, MARANAIA_CHAIN_ID | MAINNET_CHAIN_ID)
+}
+
+/// Returns the canonical Fortitude RPC URL for an optional chain ID (`4134` -> Mainnet, else Maranaia `4314`).
+#[inline]
+pub const fn default_rpc_url_for_chain_id(chain_id: Option<u64>) -> &'static str {
+    match chain_id {
+        Some(MAINNET_CHAIN_ID) => MAINNET_RPC_URL,
+        _ => MARANAIA_RPC_URL,
+    }
 }
 
 /// Resolves built-in Fortitude RPC aliases (`maranaia`, `testnet-maranaia`, `fortitude`, `fortitude-local`).
@@ -55,6 +78,15 @@ pub fn resolve_rpc_url(url_or_alias: &str) -> String {
         "fortitude" | "fortitude-mainnet" | "mainnet-fortitude" => MAINNET_RPC_URL.to_string(),
         "fortitude-local" | "fortitude-dev" => "http://127.0.0.1:8545".to_string(),
         _ => url_or_alias.trim().to_string(),
+    }
+}
+
+/// Resolves an optional `--rpc-url` / alias or derives it from `chain_id` (`4134` -> Mainnet,
+/// `4314` -> Maranaia) when omitted (`FOUNDRY-006`).
+pub fn resolve_fortitude_rpc(url_or_alias: Option<&str>, chain_id: Option<u64>) -> String {
+    match url_or_alias.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => resolve_rpc_url(raw),
+        None => default_rpc_url_for_chain_id(chain_id).to_string(),
     }
 }
 

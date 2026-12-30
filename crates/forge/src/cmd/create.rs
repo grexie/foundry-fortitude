@@ -218,6 +218,7 @@ impl CreateArgs {
             self.constructor_args.clone()
         };
 
+        let chain_id = self.chain_id().map(|c| c.id()).or_else(|| config.chain.map(|c| c.id()));
         let rpc_url = self
             .eth
             .rpc
@@ -226,7 +227,7 @@ impl CreateArgs {
             .flatten()
             .map(|u| u.into_owned())
             .or_else(|| config.get_rpc_url().and_then(|u| u.ok()).map(|u| u.into_owned()))
-            .unwrap_or_else(|| foundry_fortitude::MARANAIA_RPC_URL.to_string());
+            .unwrap_or_else(|| foundry_fortitude::default_rpc_url_for_chain_id(chain_id).to_string());
 
         let result = foundry_fortitude::rpc::deploy_fortitude_contract(
             foundry_fortitude::rpc::FortDeployRequest {
@@ -281,6 +282,7 @@ impl CreateArgs {
                     api_key: self.verifier.verifier_api_key.or(self.eth.etherscan.key),
                     storage: valid_storage,
                     compiler: Some(settings.compiler),
+                    expected_compiler_version: None,
                     compiler_sha256: settings.compiler_sha256,
                     include_paths: settings.include_paths,
                     init_args_hex: result.init_calldata_hex,
@@ -665,6 +667,8 @@ impl CreateArgs {
             network: None,
             #[cfg(feature = "fortitude")]
             fortitude_storage: None,
+            #[cfg(feature = "fortitude")]
+            skip_onchain_check: false,
         };
 
         // Check config for Etherscan API Keys to avoid preflight check failing if no
@@ -983,6 +987,8 @@ impl CreateArgs {
             network: None,
             #[cfg(feature = "fortitude")]
             fortitude_storage: None,
+            #[cfg(feature = "fortitude")]
+            skip_onchain_check: false,
         };
         // Load the full config (including foundry.toml) so the key used for resolution matches
         // what `verify.run()` will actually use, preventing a "Waiting for sourcify..." message

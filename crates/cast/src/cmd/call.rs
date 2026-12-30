@@ -295,6 +295,10 @@ impl CallArgs {
     #[cfg(feature = "fortitude")]
     async fn run_fortitude(self, to: String) -> Result<()> {
         let config = self.rpc.load_config_no_warnings().ok();
+        let chain_id = self
+            .chain
+            .map(|c| c.id())
+            .or_else(|| config.as_ref().and_then(|c| c.chain.map(|ch| ch.id())));
         let rpc_url = self
             .rpc
             .url(config.as_ref())
@@ -302,7 +306,7 @@ impl CallArgs {
             .flatten()
             .map(|u| u.into_owned())
             .or_else(|| config.as_ref().and_then(|c| c.get_rpc_url().and_then(|u| u.ok())).map(|u| u.into_owned()))
-            .unwrap_or_else(|| foundry_fortitude::MARANAIA_RPC_URL.to_string());
+            .unwrap_or_else(|| foundry_fortitude::default_rpc_url_for_chain_id(chain_id).to_string());
         let sig_or_data = self.data.as_deref().or(self.sig.as_deref());
         let height = self.block.and_then(|b| match b {
             BlockId::Number(BlockNumberOrTag::Number(n)) => Some(n),

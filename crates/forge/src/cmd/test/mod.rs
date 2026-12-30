@@ -1226,6 +1226,8 @@ impl TestArgs {
         let summary = foundry_fortitude::runner::run_forlica_tests(
             foundry_fortitude::runner::FortTestConfig {
                 project_root: config.root.clone(),
+                src_dir: config.src.clone(),
+                test_dir: config.test.clone(),
                 match_test: self.filter.test_pattern.as_ref().map(|r| r.as_str().to_string()),
                 match_contract: self
                     .filter

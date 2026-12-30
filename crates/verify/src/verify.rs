@@ -519,6 +519,11 @@ pub struct VerifyArgs {
     #[cfg(feature = "fortitude")]
     #[arg(long = "fortitude.storage", value_name = "STORAGE")]
     pub fortitude_storage: Option<String>,
+
+    /// Skip comparing reproduced bytecode hash against on-chain `/code/<address>` before Fortscan submission.
+    #[cfg(feature = "fortitude")]
+    #[arg(long)]
+    pub skip_onchain_check: bool,
 }
 
 pub fn parse_etherscan_license_type(value: &str) -> Result<String, String> {
@@ -686,6 +691,7 @@ impl VerifyArgs {
         let source_path = PathBuf::from(contract.path.ok_or_else(|| {
             eyre::eyre!("missing source path in `<path>:<contract>` for Fortitude verification")
         })?);
+        let chain_id = self.etherscan.chain.map(|c| c.id()).or_else(|| config.chain.map(|c| c.id()));
         let rpc_url = self
             .rpc
             .url(Some(&config))
@@ -693,7 +699,7 @@ impl VerifyArgs {
             .flatten()
             .map(|u| u.into_owned())
             .or_else(|| config.get_rpc_url().and_then(|u| u.ok()).map(|u| u.into_owned()))
-            .or_else(|| Some(foundry_fortitude::MARANAIA_RPC_URL.to_string()));
+            .or_else(|| Some(foundry_fortitude::default_rpc_url_for_chain_id(chain_id).to_string()));
         let api_key = self
             .verifier
             .verifier_api_key
@@ -718,6 +724,7 @@ impl VerifyArgs {
             }
             None => forc_settings.storage.clone(),
         };
+        let expected_compiler_version = self.use_solc.or(self.compiler_version);
         let resp = foundry_fortitude::verify::verify_contract_on_fortscan(
             foundry_fortitude::verify::FortscanVerifyRequest {
                 project_root: config.root.clone(),
@@ -729,13 +736,14 @@ impl VerifyArgs {
                 fortscan_url: self.verifier.verifier_url.clone(),
                 api_key,
                 storage: valid_storage,
-                compiler: self.use_solc.or(Some(forc_settings.compiler)),
+                compiler: Some(forc_settings.compiler),
+                expected_compiler_version,
                 compiler_sha256: forc_settings.compiler_sha256,
                 include_paths: forc_settings.include_paths,
                 init_args_hex: self.constructor_args,
                 deploy_height: None,
                 deploy_tx: self.creation_transaction_hash.map(|h| format!("{h:#x}")),
-                skip_onchain_check: self.skip_is_verified_check,
+                skip_onchain_check: self.skip_onchain_check,
             },
         )
         .await?;

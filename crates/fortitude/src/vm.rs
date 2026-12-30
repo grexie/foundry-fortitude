@@ -22,21 +22,22 @@ use crate::{
         FUEL_CUSTODY_NOTE_READ, FUEL_CUSTODY_PUSH_PAYOUT, FUEL_CUSTODY_READ,
         FUEL_CUSTODY_REBALANCE_BASE, FUEL_CUSTODY_REBALANCE_PER_OP, FUEL_CUSTODY_RESERVE_NEW,
         FUEL_CUSTODY_RESIZE_RECYCLE, FUEL_CUSTODY_SEALED_PAYOUT, FUEL_CUSTODY_TRANSFORM_BASE,
-        FUEL_CUSTODY_TRANSFORM_PER_KIB, INIT_SELECTOR, MAX_BUCKETS_PER_CONTRACT,
-        MAX_CRYPTO_INPUT_BYTES, MAX_DELEGATE_PAYLOAD_BYTES, MAX_EXTENSION_WINDOW, MAX_MEMO_BYTES,
-        MAX_PUBKEY_BYTES, MAX_REBALANCE_OPS, MAX_RETURN_DATA_BYTES, MAX_SEALED_AEAD_BYTES,
-        MAX_SIG_BYTES, MAX_STARK_PROOF_BYTES, MAX_STORAGE_KEY_BYTES, MAX_STORAGE_VALUE_BYTES,
-        MIN_BUCKET_AMOUNT, ML_KEM_1024_CT_BYTES, ML_KEM_1024_EK_BYTES, NATIVE_FORT_ASSET_ID,
-        PqFuelSchedule, SigAlg, StateFuelSchedule, compute_custody_transform_context_hash,
-        compute_note_commitment, derive_wallet_caller_tag, host_copy_fuel, sha3_256,
+        FUEL_CUSTODY_TRANSFORM_PER_KIB, INIT_SELECTOR, KEM_ALG_ML_KEM_1024,
+        MAX_BUCKETS_PER_CONTRACT, MAX_CRYPTO_INPUT_BYTES, MAX_DELEGATE_PAYLOAD_BYTES,
+        MAX_EXTENSION_WINDOW, MAX_MEMO_BYTES, MAX_PUBKEY_BYTES, MAX_REBALANCE_OPS,
+        MAX_RETURN_DATA_BYTES, MAX_SEALED_AEAD_BYTES, MAX_SIG_BYTES, MAX_STARK_PROOF_BYTES,
+        MAX_STORAGE_KEY_BYTES, MAX_STORAGE_VALUE_BYTES, MIN_BUCKET_AMOUNT, ML_KEM_1024_EK_BYTES,
+        NATIVE_FORT_ASSET_ID, PqFuelSchedule, SEALED_EK_HEADER_BYTES, SEALED_KEM_HEADER_CT_BYTES,
+        SigAlg, StateFuelSchedule, compute_note_commitment, derive_and_validate_stealth_pk_hash,
+        derive_wallet_caller_tag, encapsulate_mlkem1024_deterministic, host_copy_fuel, sha3_256,
         validate_koala_spend_pk, verify_signature,
     },
     zk::{
         CustodyTransformPublic, L2_STMT_MAGIC, L2_STMT_MAGIC_V2,
-        MAX_CUSTODY_TRANSFORM_PROOF_BYTES, hash_bytes_to_koala_bytes32, koala_leaf_verifier_id,
-        koala_merkle_hash_bytes32_strict, peek_l2_proof_weight,
-        try_koala_compute_custody_note_commitment_bytes, verify_custody_transform,
-        verify_host_stark_with_l2_and_context,
+        MAX_CUSTODY_TRANSFORM_PROOF_BYTES, compute_custody_transform_context_hash_v2_raw,
+        hash_bytes_to_koala_bytes32, koala_leaf_verifier_id, koala_merkle_hash_bytes32_strict,
+        peek_l2_proof_weight, try_koala_compute_custody_note_commitment_bytes,
+        verify_custody_transform, verify_host_stark_with_l2_and_context,
     },
 };
 use eyre::{Result, eyre};
@@ -78,6 +79,10 @@ const MAX_DEFERRED_GAS_PER_BLOCK: u64 = 32_000_000;
 const MAX_DEFERRED_GLOBAL: usize = 65_536;
 const MAX_DEFERRED_PER_CONTRACT: usize = 256;
 const MAX_DEFERRED_HORIZON_SLOTS: u64 = 31_536_000;
+const MAX_DEFERRED_OVERFLOW_SLOTS: u64 = 60;
+const DEFERRED_HORIZON_FUEL_PER_HOUR: u64 = 500;
+const DEFERRED_OCCUPANCY_CONGESTION_START_PCT: usize = 25;
+const DEFERRED_OCCUPANCY_FUEL_QUAD_UNIT: u64 = 1_000;
 const MAX_DEFERRED_PARAMS_BYTES: usize = 4_096;
 const MIN_DEFERRED_GAS_LIMIT: u64 = 50_000;
 const DEFAULT_DEFERRED_GAS_LIMIT: u64 = 500_000;
@@ -88,6 +93,18 @@ const MAX_DEFERRED_INLINE_DEPTH: u8 = 4;
 const FUEL_DEFERRED_IN_CONTEXT: u64 = 200;
 const FUEL_DEFERRED_ENTER_OPCODE: u64 = 1_000;
 const FUEL_DEFERRED_INLINE_DISPATCH: u64 = 5_000;
+
+#[inline]
+fn deferred_scheduling_surcharge_fuel(delta_slots: u64, total_pending: usize) -> u64 {
+    let horizon_hours = delta_slots / 3_600;
+    let horizon_fuel = horizon_hours.saturating_mul(DEFERRED_HORIZON_FUEL_PER_HOUR);
+    let occ_pct = total_pending.saturating_mul(100) / MAX_DEFERRED_GLOBAL.max(1);
+    let excess_pct = occ_pct.saturating_sub(DEFERRED_OCCUPANCY_CONGESTION_START_PCT) as u64;
+    let occupancy_fuel = excess_pct
+        .saturating_mul(excess_pct)
+        .saturating_mul(DEFERRED_OCCUPANCY_FUEL_QUAD_UNIT);
+    horizon_fuel.saturating_add(occupancy_fuel)
+}
 
 /// Consensus-committed FIP-117 deferred execution entry stored in [`WorldState`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,6 +120,9 @@ pub struct DeferredExecution {
     pub gas_limit: u64,
     pub prepaid_fort: u128,
     pub scheduled_height: u64,
+    /// `DEFERRED-001` Option 1 (`V17`): `true` iff scheduled as a nested timer from contract
+    /// custody (`deferred_phase_funding`); wallet/sponsor-funded timers burn 100% on settlement.
+    pub funded_from_custody: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -113,6 +133,7 @@ struct DeferredFrameCtx {
     deferred_opcode_entered: bool,
     deferred_inline_depth: u8,
     in_cloned_init: bool,
+    deferred_origin_hash: [u8; 32],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ComponentType, Lift, Lower)]
@@ -325,8 +346,12 @@ pub struct WorldState {
     pub events: Vec<([u8; 32], Vec<u8>)>,
     /// Cheatcode & block metadata state.
     pub cheatcodes: CheatcodeState,
-    /// Chain ID bound into `FTL2ST02`/`FTL2PF02` (`ZK-010`) L2 STARK domain context.
+    /// Chain ID bound into `FTL2ST02`/`FTL2PF02` (`ZK-010`) and Mode B `FTCSTY01` (`FOUNDRY-002`).
     pub chain_id: u64,
+    /// Genesis hash bound into Mode B `FTCSTY01` (`compute_custody_transform_context_hash_v2_raw`, `FOUNDRY-002`).
+    pub genesis_hash: [u8; 32],
+    /// Current transaction hash bound into `derive_defer_id` (`FOUNDRY-004`).
+    pub tx_hash: [u8; 32],
     /// Monotonic deployment nonce for deterministic `vm.deployArtifact` salts.
     pub deploy_nonce: u64,
     /// Pending FIP-117 deferred executions keyed by `(target_slot, seq)`.
@@ -335,6 +360,8 @@ pub struct WorldState {
     pub deferred_next_seq: u64,
     /// Total prepaid FORT currently held in FIP-117 deferred escrow.
     pub deferred_escrow_total: u128,
+    /// Total prepaid FORT burned by FIP-117 settlement (`DEFERRED-001` Option 1) & cancellation.
+    pub deferred_fee_burned: u128,
 }
 
 impl WorldState {
@@ -342,6 +369,7 @@ impl WorldState {
         Self {
             cheatcodes: CheatcodeState::new(),
             chain_id: crate::MARANAIA_CHAIN_ID,
+            genesis_hash: crate::default_genesis_hash(crate::MARANAIA_CHAIN_ID),
             ..Self::default()
         }
     }
@@ -464,6 +492,8 @@ struct SlotJournal {
     /// EIP-1153 transaction-local transient storage (`FORLICA-002`) scoped per `(contract, slot)`.
     transient: BTreeMap<([u8; 32], [u8; 32]), [u8; 32]>,
     credits: i64,
+    deferred_prepaid_fuel: u64,
+    deferred_surcharge_fuel: u64,
     root_contract: Option<[u8; 32]>,
     event_count: usize,
     event_bytes: usize,
@@ -473,6 +503,14 @@ struct SlotJournal {
 impl SlotJournal {
     fn with_root(root: [u8; 32]) -> Self {
         Self { root_contract: Some(root), ..Self::default() }
+    }
+
+    /// EIP-3529 refund capped at 20% of execution fuel (excluding deferred prepaid & surcharge fuel).
+    fn refund(&self, gross: u64) -> u64 {
+        let eligible = gross
+            .saturating_sub(self.deferred_prepaid_fuel)
+            .saturating_sub(self.deferred_surcharge_fuel);
+        (self.credits.max(0) as u64).min(eligible / 5)
     }
 
     fn merge_warm_slots_from(&mut self, other: &SlotJournal) {
@@ -779,10 +817,16 @@ fn verify_and_build_sealed_note_cm(
     let spend_pk = parse_bytes32(&env.spend_pk, "envelope.spend-pk")?;
     validate_koala_spend_pk(&spend_pk)?;
     let blinding = parse_bytes32(&env.blinding, "envelope.blinding")?;
-    if env.kem_ciphertext.len() != ML_KEM_1024_CT_BYTES {
+    if env.kem_ciphertext.len() != SEALED_KEM_HEADER_CT_BYTES {
         return Err(format!(
-            "envelope.kem-ciphertext must be {ML_KEM_1024_CT_BYTES}-byte ML-KEM-1024 ciphertext, got {}",
+            "envelope.kem-ciphertext must be {SEALED_KEM_HEADER_CT_BYTES} bytes (kem_alg=0x02 || mlkem1024_ct[1568]), got {}",
             env.kem_ciphertext.len()
+        ));
+    }
+    if env.kem_ciphertext[0] != KEM_ALG_ML_KEM_1024 {
+        return Err(format!(
+            "FIP-118: envelope kem_alg 0x{:02x} != active ML-KEM-1024 (0x{KEM_ALG_ML_KEM_1024:02x})",
+            env.kem_ciphertext[0]
         ));
     }
     if env.aead_ciphertext.len() != CANONICAL_SEALED_AEAD_BYTES
@@ -796,32 +840,58 @@ fn verify_and_build_sealed_note_cm(
     Ok(compute_note_commitment(value, &spend_pk, &NATIVE_FORT_ASSET_ID, &blinding))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_deterministic_push_note_cm(
     value: u128,
+    tx_hash: [u8; 32],
     contract_addr: [u8; 32],
     seq: u32,
     recipient_ek: &[u8],
     spend_pk_bytes: &[u8],
     memo: &[u8],
-    domain: &[u8],
+    kem_domain: &[u8],
+    blind_domain: &[u8],
 ) -> std::result::Result<[u8; 32], String> {
     let spend_pk = parse_bytes32(spend_pk_bytes, "spend-pk")?;
     validate_koala_spend_pk(&spend_pk)?;
-    if recipient_ek.len() != ML_KEM_1024_EK_BYTES {
+    let viewing_ek = if recipient_ek.len() == SEALED_EK_HEADER_BYTES {
+        if recipient_ek[0] != KEM_ALG_ML_KEM_1024 {
+            return Err(format!(
+                "FIP-118: recipient-ek kem_alg 0x{:02x} != active ML-KEM-1024 (0x{KEM_ALG_ML_KEM_1024:02x})",
+                recipient_ek[0]
+            ));
+        }
+        &recipient_ek[1..]
+    } else if recipient_ek.len() == ML_KEM_1024_EK_BYTES {
+        recipient_ek
+    } else {
         return Err(format!(
-            "recipient-ek must be {ML_KEM_1024_EK_BYTES}-byte ML-KEM-1024 key, got {}",
+            "recipient-ek must be {ML_KEM_1024_EK_BYTES}-byte ML-KEM-1024 key (or {SEALED_EK_HEADER_BYTES}-byte tagged 0x02 || ek), got {}",
             recipient_ek.len()
         ));
-    }
+    };
     if memo.len() > MAX_MEMO_BYTES {
         return Err(format!("memo exceeds {MAX_MEMO_BYTES} bytes (got {})", memo.len()));
     }
-    let mut blind_buf = Vec::with_capacity(domain.len() + 36);
-    blind_buf.extend_from_slice(domain);
+    let mut kem_buf = Vec::with_capacity(kem_domain.len() + 1 + 32 + 32 + 4);
+    kem_buf.extend_from_slice(kem_domain);
+    kem_buf.push(KEM_ALG_ML_KEM_1024);
+    kem_buf.extend_from_slice(&tx_hash);
+    kem_buf.extend_from_slice(&contract_addr);
+    kem_buf.extend_from_slice(&seq.to_le_bytes());
+    let kem_seed = sha3_256(&kem_buf);
+
+    let mut blind_buf = Vec::with_capacity(blind_domain.len() + 1 + 32 + 32 + 4);
+    blind_buf.extend_from_slice(blind_domain);
+    blind_buf.push(KEM_ALG_ML_KEM_1024);
+    blind_buf.extend_from_slice(&tx_hash);
     blind_buf.extend_from_slice(&contract_addr);
     blind_buf.extend_from_slice(&seq.to_le_bytes());
     let blinding = sha3_256(&blind_buf);
-    Ok(compute_note_commitment(value, &spend_pk, &NATIVE_FORT_ASSET_ID, &blinding))
+
+    let (_kem_ct, shared_secret) = encapsulate_mlkem1024_deterministic(viewing_ek, &kem_seed)?;
+    let stealth_pk_hash = derive_and_validate_stealth_pk_hash(&spend_pk, &shared_secret, &blinding)?;
+    Ok(compute_note_commitment(value, &stealth_pk_hash, &NATIVE_FORT_ASSET_ID, &blinding))
 }
 
 /// Shared, cheaply cloneable WASI Preview 2 Fortitude execution engine.
@@ -860,19 +930,47 @@ impl FortitudeVm {
         init_payload: Option<Vec<u8>>,
         fuel_limit: u64,
     ) -> Result<(FortAddress, [u8; 32], Option<ExecOutcome>)> {
+        self.deploy_contract_with_creator_init(
+            world,
+            creator_tag,
+            salt,
+            component_wasm,
+            init_payload,
+            false,
+            fuel_limit,
+        )
+        .await
+    }
+
+    /// Deploys raw WASI Preview 2 component bytes with explicit Protocol V12 `creator_init`
+    /// enforcement (`FOUNDRY-007`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn deploy_contract_with_creator_init(
+        &self,
+        world: Arc<Mutex<WorldState>>,
+        creator_tag: [u8; 32],
+        salt: [u8; 32],
+        component_wasm: Vec<u8>,
+        init_payload: Option<Vec<u8>>,
+        creator_init: bool,
+        fuel_limit: u64,
+    ) -> Result<(FortAddress, [u8; 32], Option<ExecOutcome>)> {
         let code_hash: [u8; 32] = Sha3_256::digest(&component_wasm).into();
         let addr = FortAddress::derive_contract(&creator_tag, &salt, &code_hash);
         {
             let mut w = world.lock().unwrap();
             w.code.insert(code_hash, component_wasm);
             w.accounts.insert(addr.0, code_hash);
+            if creator_init || init_payload.is_some() {
+                w.pending_creator_init.insert(addr.0, creator_tag);
+            }
         }
         let init_outcome = if let Some(payload) = init_payload {
             let journal = Arc::new(Mutex::new(SlotJournal::with_root(addr.0)));
             let attachment = Arc::new(Mutex::new(AttachmentConsumption::default()));
             let res = self
                 .execute_frame_internal(
-                    world,
+                    world.clone(),
                     CallFrame {
                         contract_address: addr.0,
                         caller_tag: creator_tag,
@@ -891,6 +989,9 @@ impl FortitudeVm {
                     DeferredFrameCtx::default(),
                 )
                 .await?;
+            if matches!(res.outcome, ExecOutcome::Success { .. }) {
+                world.lock().unwrap().pending_creator_init.remove(&addr.0);
+            }
             Some(res.outcome)
         } else {
             None
@@ -908,12 +1009,48 @@ impl FortitudeVm {
     ) -> Result<ExecOutcome> {
         let code_address = frame.contract_address;
         let is_init_frame = payload.len() >= 4 && payload[..4] == INIT_SELECTOR;
+        let origin_hash = {
+            let w = world.lock().unwrap();
+            if is_init_frame {
+                match w.pending_creator_init.get(&frame.contract_address) {
+                    Some(&expected_creator) if expected_creator == frame.caller_tag => {}
+                    Some(_) => {
+                        return Ok(ExecOutcome::Reverted {
+                            reason: "init (0x00000000) restricted to contract creator".to_string(),
+                            fuel_used: 0,
+                        });
+                    }
+                    None => {
+                        return Ok(ExecOutcome::Reverted {
+                            reason: "init (0x00000000) blocked: contract is not awaiting creator initialization".to_string(),
+                            fuel_used: 0,
+                        });
+                    }
+                }
+            } else if w.pending_creator_init.contains_key(&frame.contract_address) {
+                return Ok(ExecOutcome::Reverted {
+                    reason: "contract awaiting creator init (0x00000000)".to_string(),
+                    fuel_used: 0,
+                });
+            }
+            if w.tx_hash != [0u8; 32] {
+                w.tx_hash
+            } else {
+                let mut h = Sha3_256::new();
+                h.update(b"LOCAL_TX_ORIGIN_V1");
+                h.update(frame.contract_address);
+                h.update(frame.caller_tag);
+                h.update(&payload);
+                h.update(w.cheatcodes.block_height.to_le_bytes());
+                h.finalize().into()
+            }
+        };
         let journal = Arc::new(Mutex::new(SlotJournal::with_root(frame.contract_address)));
         let attachment = Arc::new(Mutex::new(AttachmentConsumption::default()));
         let res = self
             .execute_frame_internal(
-                world,
-                frame,
+                world.clone(),
+                frame.clone(),
                 code_address,
                 is_init_frame,
                 false,
@@ -921,9 +1058,15 @@ impl FortitudeVm {
                 fuel_limit,
                 journal,
                 attachment,
-                DeferredFrameCtx::default(),
+                DeferredFrameCtx {
+                    deferred_origin_hash: origin_hash,
+                    ..DeferredFrameCtx::default()
+                },
             )
             .await?;
+        if is_init_frame && matches!(res.outcome, ExecOutcome::Success { .. }) {
+            world.lock().unwrap().pending_creator_init.remove(&frame.contract_address);
+        }
         Ok(res.outcome)
     }
 
@@ -1031,6 +1174,7 @@ impl FortitudeVm {
                         deferred_opcode_entered: false,
                         deferred_inline_depth: 0,
                         in_cloned_init: false,
+                        deferred_origin_hash: entry.defer_id,
                     },
                 ))
                 .await?;
@@ -1082,6 +1226,7 @@ impl FortitudeVm {
                         deferred_opcode_entered: false,
                         deferred_inline_depth: 0,
                         in_cloned_init: false,
+                        deferred_origin_hash: entry.defer_id,
                     },
                 ))
                 .await?;
@@ -1092,17 +1237,20 @@ impl FortitudeVm {
                 total_fuel = total_fuel.saturating_add(b_fuel);
             }
 
-            // Credit unused prepaid FORT to effective contract's FIP-115 free custody balance.
+            // DEFERRED-001 Option 1 (V17): Burn 100% of unused prepaid FORT on wallet/sponsor-funded
+            // timers; refund unused remainder to contract FIP-115 custody ONLY for nested timers
+            // funded from contract custody (`funded_from_custody == true`).
             let fuel_used = total_fuel.min(entry.gas_limit);
             let used_fort = (fuel_used as u128)
                 .saturating_mul(DEFERRED_FEE_PER_FUEL)
                 .min(entry.prepaid_fort);
             let unused_fort = entry.prepaid_fort.saturating_sub(used_fort);
-            if unused_fort > 0 {
-                let mut w = world.lock().unwrap();
-                if w.accounts.contains_key(&entry.effective_contract) {
-                    let _ = w.credit_custody(entry.effective_contract, unused_fort);
-                }
+            let mut w = world.lock().unwrap();
+            if entry.funded_from_custody && unused_fort > 0 && w.accounts.contains_key(&entry.effective_contract) {
+                let _ = w.credit_custody(entry.effective_contract, unused_fort);
+                w.deferred_fee_burned = w.deferred_fee_burned.saturating_add(used_fort);
+            } else {
+                w.deferred_fee_burned = w.deferred_fee_burned.saturating_add(entry.prepaid_fort);
             }
         }
         Ok(processed)
@@ -1237,19 +1385,18 @@ impl FortitudeVm {
                     || format!("{e:#}").contains("all fuel consumed")
             );
 
-        if frame.depth == 0 {
-            let mut w = world.lock().unwrap();
-            if let Some(sponsor) = w.cheatcodes.active_gas_sponsor {
-                *w.cheatcodes.sponsored_fuel_used.entry(sponsor).or_default() += fuel_used;
-            }
-        }
-
         match call_res {
             Ok((Ok(output),)) => {
                 if output.len() > MAX_RETURN_DATA_BYTES {
                     let copy_fuel = host_copy_fuel(output.len());
                     let total_used = fuel_used.saturating_add(copy_fuel).min(fuel_limit);
                     let copy_oof = fuel_used.saturating_add(copy_fuel) > fuel_limit;
+                    if frame.depth == 0 {
+                        let mut w = world.lock().unwrap();
+                        if let Some(sponsor) = w.cheatcodes.active_gas_sponsor {
+                            *w.cheatcodes.sponsored_fuel_used.entry(sponsor).or_default() += total_used;
+                        }
+                    }
                     restore_world_preserving_consumed_cheatcodes(&world, snapshot);
                     *slot_journal.lock().unwrap() = journal_snapshot;
                     *attachment.lock().unwrap() = attachment_snapshot;
@@ -1270,19 +1417,37 @@ impl FortitudeVm {
                         custody_note_consumed: false,
                     });
                 }
+                let net_fuel = if frame.depth == 0 {
+                    let refund = slot_journal.lock().unwrap().refund(fuel_used);
+                    fuel_used.saturating_sub(refund)
+                } else {
+                    fuel_used
+                };
+                if frame.depth == 0 {
+                    let mut w = world.lock().unwrap();
+                    if let Some(sponsor) = w.cheatcodes.active_gas_sponsor {
+                        *w.cheatcodes.sponsored_fuel_used.entry(sponsor).or_default() += net_fuel;
+                    }
+                }
                 let emitted = {
                     let w = world.lock().unwrap();
                     w.events[events_before..].to_vec()
                 };
                 let att_final = *attachment.lock().unwrap();
                 Ok(InternalExecResult {
-                    outcome: ExecOutcome::Success { output, fuel_used, events: emitted },
+                    outcome: ExecOutcome::Success { output, fuel_used: net_fuel, events: emitted },
                     out_of_fuel: false,
                     accepted_attached_value: att_final.accepted_attached_value,
                     custody_note_consumed: att_final.custody_note_consumed,
                 })
             }
             Ok((Err(reason),)) => {
+                if frame.depth == 0 {
+                    let mut w = world.lock().unwrap();
+                    if let Some(sponsor) = w.cheatcodes.active_gas_sponsor {
+                        *w.cheatcodes.sponsored_fuel_used.entry(sponsor).or_default() += fuel_used;
+                    }
+                }
                 restore_world_preserving_consumed_cheatcodes(&world, snapshot);
                 *slot_journal.lock().unwrap() = journal_snapshot;
                 *attachment.lock().unwrap() = attachment_snapshot;
@@ -1294,6 +1459,12 @@ impl FortitudeVm {
                 })
             }
             Err(trap) => {
+                if frame.depth == 0 {
+                    let mut w = world.lock().unwrap();
+                    if let Some(sponsor) = w.cheatcodes.active_gas_sponsor {
+                        *w.cheatcodes.sponsored_fuel_used.entry(sponsor).or_default() += fuel_used;
+                    }
+                }
                 restore_world_preserving_consumed_cheatcodes(&world, snapshot);
                 *slot_journal.lock().unwrap() = journal_snapshot;
                 *attachment.lock().unwrap() = attachment_snapshot;
@@ -1978,7 +2149,7 @@ fn register_host_interfaces(linker: &mut Linker<StoreData>) -> wasmtime::Result<
                     true,
                     chain_id,
                     &contract_addr,
-                    false,
+                    true,
                 ),))
             },
         )?;
@@ -2061,7 +2232,7 @@ fn register_host_interfaces(linker: &mut Linker<StoreData>) -> wasmtime::Result<
                     return Ok((Err("shielded payout value must be > 0".to_string()),));
                 }
                 let addr = store.data().frame.contract_address;
-                let seq = {
+                let (tx_hash, seq) = {
                     let w = store.data().world.lock().unwrap();
                     let (_, _, free) = match w.custody_balances(&addr) {
                         Ok(b) => b,
@@ -2072,16 +2243,18 @@ fn register_host_interfaces(linker: &mut Linker<StoreData>) -> wasmtime::Result<
                             "insufficient free custody balance: requested {value}, free {free}"
                         )),));
                     }
-                    w.emit_seq
+                    (w.tx_hash, w.emit_seq)
                 };
                 let cm = match build_deterministic_push_note_cm(
                     value,
+                    tx_hash,
                     addr,
                     seq,
                     &recipient_ek,
                     &spend_pk,
                     &memo,
-                    b"fort:emit:blind:v1:",
+                    b"fort:emit:kem:v2:",
+                    b"fort:emit:blind:v2:",
                 ) {
                     Ok(c) => c,
                     Err(e) => return Ok((Err(e),)),
@@ -2217,6 +2390,7 @@ fn register_host_interfaces(linker: &mut Linker<StoreData>) -> wasmtime::Result<
                         w.accounts.insert(new_addr.0, code_hash);
                     }
                     let remaining_fuel = store.get_fuel().unwrap_or(0);
+                    let child_gas = eip150_child_fuel(remaining_fuel, None);
                     let child_frame = CallFrame {
                         contract_address: new_addr.0,
                         caller_tag: caller,
@@ -2232,6 +2406,7 @@ fn register_host_interfaces(linker: &mut Linker<StoreData>) -> wasmtime::Result<
                         deferred_opcode_entered: false,
                         deferred_inline_depth: store.data().deferred.deferred_inline_depth,
                         in_cloned_init: true,
+                        deferred_origin_hash: store.data().deferred.deferred_origin_hash,
                     };
                     let res = vm
                         .execute_frame_internal(
@@ -2241,7 +2416,7 @@ fn register_host_interfaces(linker: &mut Linker<StoreData>) -> wasmtime::Result<
                             true,
                             false,
                             init_payload,
-                            remaining_fuel,
+                            child_gas,
                             slot_journal.clone(),
                             Arc::new(Mutex::new(AttachmentConsumption::default())),
                             child_deferred,
@@ -2250,9 +2425,13 @@ fn register_host_interfaces(linker: &mut Linker<StoreData>) -> wasmtime::Result<
                         .map_err(|e| wasmtime::Error::msg(e.to_string()))?;
 
                     if res.out_of_fuel {
+                        let child_used = match &res.outcome {
+                            ExecOutcome::Success { fuel_used, .. }
+                            | ExecOutcome::Reverted { fuel_used, .. } => *fuel_used,
+                        };
                         restore_world_preserving_consumed_cheatcodes(&world, pre_snapshot);
-                        let _ = consume_host_fuel(&mut store, remaining_fuel.saturating_add(1));
-                        return Err(wasmtime::Error::from(Trap::OutOfFuel));
+                        consume_host_fuel(&mut store, child_used)?;
+                        return Ok((apply_expect_revert(expected_revert, Err("out of fuel".to_string())),));
                     }
                     let (child_res, child_fuel) = match res.outcome {
                         ExecOutcome::Success { fuel_used, .. } => {
@@ -2336,6 +2515,7 @@ fn register_host_interfaces(linker: &mut Linker<StoreData>) -> wasmtime::Result<
                     }
 
                     let remaining_fuel = store.get_fuel().unwrap_or(0);
+                    let child_gas = eip150_child_fuel(remaining_fuel, None);
                     let child = CallFrame {
                         contract_address: target,
                         caller_tag: parent.contract_address,
@@ -2351,6 +2531,7 @@ fn register_host_interfaces(linker: &mut Linker<StoreData>) -> wasmtime::Result<
                         deferred_opcode_entered: false,
                         deferred_inline_depth: store.data().deferred.deferred_inline_depth,
                         in_cloned_init: true,
+                        deferred_origin_hash: store.data().deferred.deferred_origin_hash,
                     };
                     let res = vm
                         .execute_frame_internal(
@@ -2360,7 +2541,7 @@ fn register_host_interfaces(linker: &mut Linker<StoreData>) -> wasmtime::Result<
                             true,
                             false,
                             init_payload,
-                            remaining_fuel,
+                            child_gas,
                             slot_journal,
                             Arc::new(Mutex::new(AttachmentConsumption::default())),
                             child_deferred,
@@ -2369,8 +2550,15 @@ fn register_host_interfaces(linker: &mut Linker<StoreData>) -> wasmtime::Result<
                         .map_err(|e| wasmtime::Error::msg(e.to_string()))?;
 
                     if res.out_of_fuel {
-                        let _ = consume_host_fuel(&mut store, remaining_fuel.saturating_add(1));
-                        return Err(wasmtime::Error::from(Trap::OutOfFuel));
+                        let child_used = match &res.outcome {
+                            ExecOutcome::Success { fuel_used, .. }
+                            | ExecOutcome::Reverted { fuel_used, .. } => *fuel_used,
+                        };
+                        consume_host_fuel(
+                            &mut store,
+                            child_used.saturating_add(host_copy_fuel("out of fuel".len())),
+                        )?;
+                        return Ok((apply_expect_revert(expected_revert, Err("out of fuel".to_string())),));
                     }
                     let (child_res, child_fuel, ret_len) = match res.outcome {
                         ExecOutcome::Success { output, fuel_used, .. } => {
@@ -2947,15 +3135,20 @@ fn register_host_interfaces(linker: &mut Linker<StoreData>) -> wasmtime::Result<
                     Err(e) => return Ok((Err(e),)),
                 };
                 let addr = store.data().frame.contract_address;
-                let seq = store.data().world.lock().unwrap().emit_seq;
+                let (tx_hash, seq) = {
+                    let w = store.data().world.lock().unwrap();
+                    (w.tx_hash, w.emit_seq)
+                };
                 let cm = match build_deterministic_push_note_cm(
                     value,
+                    tx_hash,
                     addr,
                     seq,
                     &ek,
                     &spk,
                     &memo,
-                    b"fort:fip115:push:blind:v1:",
+                    b"fort:fip115:push:kem:v2:",
+                    b"fort:fip115:push:blind:v2:",
                 ) {
                     Ok(c) => c,
                     Err(e) => return Ok((Err(e),)),
@@ -3429,10 +3622,16 @@ fn register_host_interfaces(linker: &mut Linker<StoreData>) -> wasmtime::Result<
                         Ok(c) => c,
                         Err(e) => return Ok((Err(e),)),
                     };
-                    if uo.kem_ciphertext.len() != ML_KEM_1024_CT_BYTES {
+                    if uo.kem_ciphertext.len() != SEALED_KEM_HEADER_CT_BYTES {
                         return Ok((Err(format!(
-                            "out-user-note.kem-ciphertext must be {ML_KEM_1024_CT_BYTES}-byte ML-KEM-1024 ciphertext, got {}",
+                            "out-user-note.kem-ciphertext must be {SEALED_KEM_HEADER_CT_BYTES} bytes (kem_alg=0x02 || mlkem1024_ct[1568]), got {}",
                             uo.kem_ciphertext.len()
+                        )),));
+                    }
+                    if uo.kem_ciphertext[0] != KEM_ALG_ML_KEM_1024 {
+                        return Ok((Err(format!(
+                            "FIP-118: out-user-note kem_alg 0x{:02x} != active ML-KEM-1024 (0x{KEM_ALG_ML_KEM_1024:02x})",
+                            uo.kem_ciphertext[0]
                         )),));
                     }
                     if uo.aead_ciphertext.len() != CANONICAL_SEALED_AEAD_BYTES
@@ -3447,7 +3646,7 @@ fn register_host_interfaces(linker: &mut Linker<StoreData>) -> wasmtime::Result<
                     let mac: [u8; 32] = uo.aead_ciphertext[4..36].try_into().unwrap();
                     let ct = uo.aead_ciphertext[36..].to_vec();
                     user_cms.push(cm);
-                    out_user_notes.push((cm, uo.kem_ciphertext, ephem, mac, ct));
+                    out_user_notes.push((cm, uo.kem_ciphertext[1..].to_vec(), ephem, mac, ct));
                 }
                 let burn_amount = if burn_le.is_empty() {
                     0u128
@@ -3488,7 +3687,7 @@ fn register_host_interfaces(linker: &mut Linker<StoreData>) -> wasmtime::Result<
                 };
 
                 // Pre-check inputs exist & are unspent BEFORE expensive STARK verification.
-                let block_height = {
+                let (block_height, chain_id, genesis_hash) = {
                     let w = store.data().world.lock().unwrap();
                     for cm in &in_cms {
                         if w.spent_custody_notes.contains(cm) {
@@ -3498,18 +3697,29 @@ fn register_host_interfaces(linker: &mut Linker<StoreData>) -> wasmtime::Result<
                             return Ok((Err("input CustodyNote not found".to_string()),));
                         }
                     }
-                    w.cheatcodes.block_height
+                    (w.cheatcodes.block_height, w.chain_id, w.genesis_hash)
                 };
 
-                // REAL Plonky3 `CustodyTransformAir` (`FTCSTY01`) STARK proof verification!
-                let ctx_hash = compute_custody_transform_context_hash(
+                // REAL Plonky3 `CustodyTransformAir` (`FTCSTY01`) STARK proof verification (Protocol V15+ v2 context)!
+                let raw_envelopes: Vec<([u8; 32], &[u8], [u8; 4], [u8; 32], &[u8])> = out_user_notes
+                    .iter()
+                    .map(|(cm, kem_ct, ephem, mac, ct)| {
+                        (*cm, kem_ct.as_slice(), *ephem, *mac, ct.as_slice())
+                    })
+                    .collect();
+                let ctx_hash = match compute_custody_transform_context_hash_v2_raw(
+                    chain_id,
+                    &genesis_hash,
                     &addr,
                     &in_cms,
                     consume_attached,
                     &out_val_cms,
-                    &out_user_notes,
+                    &raw_envelopes,
                     burn_amount,
-                );
+                ) {
+                    Ok(h) => h,
+                    Err(e) => return Ok((Err(e),)),
+                };
                 let pub_in = match CustodyTransformPublic::from_host_bytes(
                     &addr,
                     &in_cms,
@@ -3674,6 +3884,7 @@ fn register_host_interfaces(linker: &mut Linker<StoreData>) -> wasmtime::Result<
                         depth: parent.depth + 1,
                     };
                     let remaining_fuel = store.get_fuel().unwrap_or(0);
+                    let child_gas = eip150_child_fuel(remaining_fuel, None);
                     let child_deferred = DeferredFrameCtx {
                         in_deferred_context: false,
                         deferred_phase_funding: store.data().deferred.deferred_phase_funding,
@@ -3681,6 +3892,7 @@ fn register_host_interfaces(linker: &mut Linker<StoreData>) -> wasmtime::Result<
                         deferred_opcode_entered: false,
                         deferred_inline_depth: store.data().deferred.deferred_inline_depth,
                         in_cloned_init: false,
+                        deferred_origin_hash: store.data().deferred.deferred_origin_hash,
                     };
                     let res = vm
                         .execute_frame_internal(
@@ -3690,7 +3902,7 @@ fn register_host_interfaces(linker: &mut Linker<StoreData>) -> wasmtime::Result<
                             false,
                             true,
                             payload,
-                            remaining_fuel,
+                            child_gas,
                             slot_journal.clone(),
                             Arc::new(Mutex::new(AttachmentConsumption::default())),
                             child_deferred,
@@ -3699,10 +3911,17 @@ fn register_host_interfaces(linker: &mut Linker<StoreData>) -> wasmtime::Result<
                         .map_err(|e| wasmtime::Error::msg(e.to_string()))?;
 
                     if res.out_of_fuel {
+                        let child_used = match &res.outcome {
+                            ExecOutcome::Success { fuel_used, .. }
+                            | ExecOutcome::Reverted { fuel_used, .. } => *fuel_used,
+                        };
                         restore_world_preserving_consumed_cheatcodes(&world, pre_snapshot);
                         *slot_journal.lock().unwrap() = pre_journal_snapshot;
-                        let _ = consume_host_fuel(&mut store, remaining_fuel.saturating_add(1));
-                        return Err(wasmtime::Error::from(Trap::OutOfFuel));
+                        consume_host_fuel(
+                            &mut store,
+                            child_used.saturating_add(host_copy_fuel("out of fuel".len())),
+                        )?;
+                        return Ok((apply_expect_revert(expected_revert, Err("out of fuel".to_string())),));
                     }
                     let (child_res, child_fuel, ret_len) = match res.outcome {
                         ExecOutcome::Success { output, fuel_used, .. } => {
@@ -3803,6 +4022,7 @@ fn register_host_interfaces(linker: &mut Linker<StoreData>) -> wasmtime::Result<
                 }
                 w.deferred_executions.remove(&key);
                 w.deferred_escrow_total = w.deferred_escrow_total.saturating_sub(prepaid);
+                w.deferred_fee_burned = w.deferred_fee_burned.saturating_add(prepaid);
                 Ok((Ok(true),))
             },
         )?;
@@ -3963,6 +4183,7 @@ async fn exec_deferred_vm(
                     deferred_opcode_entered: false,
                     deferred_inline_depth: deferred_ctx.deferred_inline_depth + 1,
                     in_cloned_init: false,
+                    deferred_origin_hash: deferred_ctx.deferred_origin_hash,
                 },
             ))
             .await
@@ -4037,6 +4258,7 @@ async fn exec_deferred_vm(
                 deferred_opcode_entered: false,
                 deferred_inline_depth: deferred_ctx.deferred_inline_depth + 1,
                 in_cloned_init: false,
+                deferred_origin_hash: deferred_ctx.deferred_origin_hash,
             },
         ))
         .await
@@ -4076,6 +4298,27 @@ async fn exec_deferred_vm(
     }
 
     // Case 2: Future consensus-committed scheduling (`timestamp > block.timestamp`)
+    // MONETARY-008: Ban future `defer` in FIP-103 sponsored calls and in nested cross-contract callees.
+    if !deferred_ctx.deferred_phase_funding
+        && world.lock().unwrap().cheatcodes.active_gas_sponsor.is_some()
+    {
+        return Ok((Err(
+            "MONETARY-008: FIP-117 deferred execution cannot be scheduled in a FIP-103 sponsored transaction"
+                .to_string(),
+        ),));
+    }
+    if slot_journal
+        .lock()
+        .unwrap()
+        .root_contract
+        .is_some_and(|root| root != parent.contract_address)
+    {
+        return Ok((Err(
+            "MONETARY-008: future deferred execution is restricted to the root contract scope (nested cross-contract callees cannot siphon outer gas or self-fund from custody)"
+                .to_string(),
+        ),));
+    }
+
     let eff_gas = if gas_limit == 0 {
         DEFAULT_DEFERRED_GAS_LIMIT
     } else {
@@ -4088,22 +4331,41 @@ async fn exec_deferred_vm(
     }
 
     consume_host_fuel(&mut store, DEFERRED_SCHEDULE_OVERHEAD_FUEL)?;
-    if !deferred_ctx.deferred_phase_funding && store.get_fuel().unwrap_or(0) < eff_gas {
-        consume_host_fuel(&mut store, eff_gas)?;
-    }
 
     let prepaid_fort = (eff_gas as u128).saturating_mul(DEFERRED_FEE_PER_FUEL);
     let current_slot = now_ms / DEFERRED_SLOT_MS;
-    let target_slot = timestamp.div_ceil(DEFERRED_SLOT_MS).max(current_slot + 1);
-    if target_slot > current_slot.saturating_add(MAX_DEFERRED_HORIZON_SLOTS) {
+    let base_target_slot = timestamp.div_ceil(DEFERRED_SLOT_MS).max(current_slot + 1);
+    if base_target_slot > current_slot.saturating_add(MAX_DEFERRED_HORIZON_SLOTS) {
         return Ok((Err(format!(
-            "FIP-117: target_slot ({target_slot}) exceeds max scheduling horizon"
+            "FIP-117: target_slot ({base_target_slot}) exceeds max scheduling horizon"
         )),));
     }
 
     let eff = parent.contract_address;
-    let defer_id = {
-        let mut w = world.lock().unwrap();
+    let (target_slot, surcharge_fuel) = {
+        let w = world.lock().unwrap();
+        let mut chosen_slot = None;
+        for spill in 0..=MAX_DEFERRED_OVERFLOW_SLOTS {
+            let Some(candidate_slot) = base_target_slot.checked_add(spill) else {
+                break;
+            };
+            if candidate_slot > current_slot.saturating_add(MAX_DEFERRED_HORIZON_SLOTS) {
+                break;
+            }
+            let (slot_count, slot_gas) = w
+                .deferred_executions
+                .range((candidate_slot, 0)..=(candidate_slot, u64::MAX))
+                .fold((0usize, 0u64), |(c, g), (_, e)| (c + 1, g.saturating_add(e.gas_limit)));
+            if slot_count < MAX_DEFERRED_PER_SLOT
+                && slot_gas.saturating_add(eff_gas) <= MAX_DEFERRED_GAS_PER_SLOT
+            {
+                chosen_slot = Some(candidate_slot);
+                break;
+            }
+        }
+        let Some(target_slot) = chosen_slot else {
+            return Ok((Err("FIP-117: deferred slot capacity full".to_string()),));
+        };
         if w.deferred_executions.len() >= MAX_DEFERRED_GLOBAL {
             return Ok((Err("FIP-117: global pending deferred cap exceeded".to_string()),));
         }
@@ -4115,16 +4377,25 @@ async fn exec_deferred_vm(
         if contract_count >= MAX_DEFERRED_PER_CONTRACT {
             return Ok((Err("FIP-117: per-contract pending deferred cap exceeded".to_string()),));
         }
-        let (slot_count, slot_gas) = w
-            .deferred_executions
-            .range((target_slot, 0)..=(target_slot, u64::MAX))
-            .fold((0usize, 0u64), |(c, g), (_, e)| (c + 1, g.saturating_add(e.gas_limit)));
-        if slot_count >= MAX_DEFERRED_PER_SLOT
-            || slot_gas.saturating_add(eff_gas) > MAX_DEFERRED_GAS_PER_SLOT
-        {
-            return Ok((Err("FIP-117: deferred slot capacity full".to_string()),));
-        }
+        let total_pending = w.deferred_executions.len().saturating_add(1);
+        let surcharge_fuel = deferred_scheduling_surcharge_fuel(
+            target_slot.saturating_sub(current_slot),
+            total_pending,
+        );
+        (target_slot, surcharge_fuel)
+    };
 
+    let fuel_needed = if deferred_ctx.deferred_phase_funding {
+        surcharge_fuel
+    } else {
+        surcharge_fuel.saturating_add(eff_gas)
+    };
+    if store.get_fuel().unwrap_or(0) < fuel_needed {
+        consume_host_fuel(&mut store, fuel_needed)?;
+    }
+
+    let defer_id = {
+        let mut w = world.lock().unwrap();
         if deferred_ctx.deferred_phase_funding {
             let (_, _, free) = match w.custody_balances(&eff) {
                 Ok(b) => b,
@@ -4141,10 +4412,15 @@ async fn exec_deferred_vm(
 
         let seq = w.deferred_next_seq;
         w.deferred_next_seq = w.deferred_next_seq.saturating_add(1);
+        let origin_hash = if deferred_ctx.deferred_origin_hash != [0u8; 32] {
+            deferred_ctx.deferred_origin_hash
+        } else {
+            w.tx_hash
+        };
         let mut id_pre = Vec::with_capacity(96);
         id_pre.extend_from_slice(b"fort:fip117:id:v1:");
         id_pre.extend_from_slice(&chain_id.to_le_bytes());
-        id_pre.extend_from_slice(&[0u8; 32]);
+        id_pre.extend_from_slice(&origin_hash);
         id_pre.extend_from_slice(&eff);
         id_pre.extend_from_slice(&seq.to_le_bytes());
         let defer_id = sha3_256(&id_pre);
@@ -4164,12 +4440,18 @@ async fn exec_deferred_vm(
                 gas_limit: eff_gas,
                 prepaid_fort,
                 scheduled_height: cur_height,
+                funded_from_custody: deferred_ctx.deferred_phase_funding,
             },
         );
         defer_id
     };
-    if !deferred_ctx.deferred_phase_funding {
-        consume_host_fuel(&mut store, eff_gas)?;
+    consume_host_fuel(&mut store, fuel_needed)?;
+    {
+        let mut j = slot_journal.lock().unwrap();
+        j.deferred_surcharge_fuel = j.deferred_surcharge_fuel.saturating_add(surcharge_fuel);
+        if !deferred_ctx.deferred_phase_funding {
+            j.deferred_prepaid_fuel = j.deferred_prepaid_fuel.saturating_add(eff_gas);
+        }
     }
     Ok((Ok(defer_id.to_vec()),))
 }
@@ -4248,6 +4530,7 @@ async fn exec_delegate_call_vm(
             deferred_opcode_entered: false,
             deferred_inline_depth: d.deferred_inline_depth,
             in_cloned_init: d.in_cloned_init,
+            deferred_origin_hash: d.deferred_origin_hash,
         }
     };
     let child_frame = CallFrame { depth: parent.depth + 1, ..parent };
@@ -4431,9 +4714,21 @@ async fn exec_call_contract_vm(
         deferred_opcode_entered: false,
         deferred_inline_depth: store.data().deferred.deferred_inline_depth,
         in_cloned_init: false,
+        deferred_origin_hash: store.data().deferred.deferred_origin_hash,
     };
     let remaining_fuel = store.get_fuel().unwrap_or(0);
     let child_gas = eip150_child_fuel(remaining_fuel, gas_cap);
+    let promoted_root = parent.depth == 0
+        && target != parent.contract_address
+        && world.lock().unwrap().cheatcodes.test_harness_addr == Some(parent.contract_address);
+    let prev_root_contract = if promoted_root {
+        let mut j = slot_journal.lock().unwrap();
+        let prev = j.root_contract;
+        j.root_contract = Some(target);
+        Some(prev)
+    } else {
+        None
+    };
     let res = vm
         .execute_frame_internal(
             world.clone(),
@@ -4449,6 +4744,9 @@ async fn exec_call_contract_vm(
         )
         .await
         .map_err(|e| wasmtime::Error::msg(e.to_string()))?;
+    if let Some(prev) = prev_root_contract {
+        slot_journal.lock().unwrap().root_contract = prev;
+    }
 
     let child_fuel = match &res.outcome {
         ExecOutcome::Success { fuel_used, .. } | ExecOutcome::Reverted { fuel_used, .. } => *fuel_used,
@@ -4570,6 +4868,7 @@ async fn exec_static_call_vm(
         deferred_opcode_entered: false,
         deferred_inline_depth: store.data().deferred.deferred_inline_depth,
         in_cloned_init: false,
+        deferred_origin_hash: store.data().deferred.deferred_origin_hash,
     };
     let child_journal = Arc::new(Mutex::new(parent_journal.lock().unwrap().clone()));
     let remaining_fuel = store.get_fuel().unwrap_or(0);

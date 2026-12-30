@@ -16,6 +16,8 @@ roots = ["src", "test"]
 
 [profile.default.external_compilers.settings]
 compiler = "forc"
+# Pin the `forc` binary SHA-256 digest for reproducible builds (`0.8.7+`):
+# compiler_sha256 = "<64-char lowercase hex sha256>"
 target = "wasm32-wasip2"
 storage = "slots"
 
@@ -26,7 +28,7 @@ local = "http://127.0.0.1:8545"
 "#;
 
 pub const FORT_STD_TEST_FOR: &str = r#"// SPDX-License-Identifier: MIT OR Apache-2.0
-pragma forlica ^0.8.4;
+pragma forlica ^0.8.7;
 
 /// Fortitude Foundry Cheatcode VM interface intercepted at the canonical 32-byte
 /// Fortitude-native `FORT_VM_ADDRESS` (`SHA3-256("fort:foundry:vm:v1:")` =
@@ -152,7 +154,7 @@ abstract contract FortTest {
 "#;
 
 pub const COUNTER_FOR: &str = r#"// SPDX-License-Identifier: MIT OR Apache-2.0
-pragma forlica ^0.8.4;
+pragma forlica ^0.8.7;
 
 /// Minimal Forlica counter contract compiled to deterministic WASI Preview 2 (`wasm32-wasip2`).
 contract Counter {
@@ -177,14 +179,37 @@ contract Counter {
         lastCaller = msg.sender;
     }
 
+    function decrement() external {
+        require(number > 0, "Counter: underflow");
+        number -= 1;
+        lastCaller = msg.sender;
+    }
+
     function getNumber() external view returns (uint256) {
         return number;
+    }
+
+    /// Accepts attached shielded FORT into FIP-115 Mode A contract custody.
+    function depositCustody() external returns (uint128) {
+        return custody.accept();
+    }
+
+    /// Returns `(total, reserved, free)` FIP-115 Mode A custody balances.
+    function custodyBalances() external view returns (uint128, uint128, uint128) {
+        return custody.balances();
+    }
+
+    /// Schedules a FIP-117 deferred increment at `block.timestamp + delayMs`.
+    function scheduleIncrement(uint64 delayMs) external {
+        defer(block.timestamp + delayMs, 300000) {
+            this.number += 1;
+        }
     }
 }
 "#;
 
 pub const COUNTER_TEST_FOR: &str = r#"// SPDX-License-Identifier: MIT OR Apache-2.0
-pragma forlica ^0.8.4;
+pragma forlica ^0.8.7;
 
 import "../lib/fort-std/src/Test.for";
 import "../src/Counter.for";
@@ -192,8 +217,12 @@ import "../src/Counter.for";
 interface ICounter {
     function setNumber(uint256 newNumber) external;
     function increment() external;
+    function decrement() external;
     function getNumber() external view returns (uint256);
     function lastCaller() external view returns (tag32);
+    function depositCustody() external returns (uint128);
+    function custodyBalances() external view returns (uint128, uint128, uint128);
+    function scheduleIncrement(uint64 delayMs) external;
 }
 
 contract CounterTest is FortTest {
@@ -212,6 +241,13 @@ contract CounterTest is FortTest {
         assertEq(counter.getNumber(), 42);
     }
 
+    function testExpectRevertUnderflow() external {
+        bytes memory zeroInit = abi.encodePacked(uint256(0));
+        ICounter zeroCounter = ICounter(vm.deployArtifact("Counter", zeroInit));
+        vm.expectRevertWithReason("Counter: underflow");
+        zeroCounter.decrement();
+    }
+
     function testPrankCallerTag() external {
         tag32 alice = tag32(0x1111111111111111111111111111111111111111111111111111111111111111);
         vm.prankCallerTag(alice);
@@ -227,6 +263,25 @@ contract CounterTest is FortTest {
         counter.setNumber(77);
         assertEq(counter.getNumber(), 77);
         assertEqTag(counter.lastCaller(), expectedTag);
+    }
+
+    function testFip115CustodyDeposit() external {
+        vm.attachShieldedValue(500);
+        uint128 accepted = counter.depositCustody();
+        assertEq(uint256(accepted), 500);
+        (uint128 total, uint128 reserved, uint128 free) = counter.custodyBalances();
+        assertEq(uint256(total), 500);
+        assertEq(uint256(reserved), 0);
+        assertEq(uint256(free), 500);
+    }
+
+    function testFip117DeferredIncrement() external {
+        counter.scheduleIncrement(5000);
+        assertEq(uint256(vm.pendingDeferredCount()), 1);
+        assertEq(counter.getNumber(), 41);
+        vm.warp(block.timestamp + 5000);
+        assertEq(uint256(vm.pendingDeferredCount()), 0);
+        assertEq(counter.getNumber(), 42);
     }
 
     function testFortitudeCheatcodes() external {
@@ -269,7 +324,9 @@ out/
 
 pub const README_MD: &str = r#"# Forlica Foundry Project
 
-Built for [Fortitude](https://fortitude.grexie.com) using [`foundry-fortitude`](https://github.com/grexie/foundry-fortitude) and `forc`.
+Built for [Fortitude](https://fortitude.grexie.com) (`v0.9.0`, Protocol `V17`) using [`foundry-fortitude`](https://github.com/grexie/foundry-fortitude) and `forc` (`^0.8.7`).
+
+Includes starter examples for `expectRevert`, `FIP-115` Mode A custody, `FIP-117` deferred execution, and `FIP-118` (`forts3:` / `ML-KEM-1024`). Pin `compiler_sha256` in `foundry.toml` for reproducible Fortscan verification.
 
 ## Quickstart
 
@@ -277,13 +334,13 @@ Built for [Fortitude](https://fortitude.grexie.com) using [`foundry-fortitude`](
 # Build Forlica (.for) contracts into WASI Preview 2 (.wasm) artifacts
 forge build
 
-# Run native Forlica tests & fuzzing with Fortitude cheatcodes
+# Run native Forlica tests & fuzzing with Fortitude cheatcodes (FIP-115, FIP-117, expectRevert)
 forge test --network fortitude
 
 # Format .for files
 forge fmt
 
-# Start a local Fortitude simulation devnet (exposes `"simulation": true` in `/status`)
+# Start a local Fortitude simulation devnet (Protocol V17, `"simulation": true` in `/status`)
 anvil --network fortitude
 
 # Deploy to Maranaia Testnet (Chain 4314)

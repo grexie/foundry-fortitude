@@ -4,12 +4,13 @@
 
 use crate::zk::{
     KOALABEAR_MODULUS, koala_compute_note_commitment_bytes, koala_derive_caller_tag_bytes,
-    koala_derive_spend_pk_bytes,
+    koala_derive_spend_pk_bytes, try_koala_derive_stealth_pk_hash_bytes,
 };
 use ml_dsa::{
     EncodedSignature, EncodedVerifyingKey, Keypair, MlDsa65, MlDsa87, Signature as MlDsaSig,
     SigningKey as MlDsaSigningKey, VerifyingKey as MlDsaVerifyingKey,
 };
+use ml_kem::{EncapsulationKey, MlKem1024};
 use sha3::{
     Digest, Sha3_256, Shake256,
     digest::{ExtendableOutput, Update, XofReader},
@@ -29,8 +30,13 @@ pub const NATIVE_FORT_ASSET_ID: [u8; 32] = [0u8; 32];
 pub const INIT_SELECTOR: [u8; 4] = [0x00, 0x00, 0x00, 0x00];
 
 /// Exact FIPS 203 ML-KEM-1024 encapsulation key and ciphertext sizes (`FIP-118`, Protocol V16+).
+pub const KEM_ALG_ML_KEM_1024: u8 = 0x02;
 pub const ML_KEM_1024_EK_BYTES: usize = 1_568;
 pub const ML_KEM_1024_CT_BYTES: usize = 1_568;
+/// Canonical `FIP-115`/`FIP-118` custody KEM envelope size: `kem_alg(1 = 0x02) || mlkem1024_ct(1568)`.
+pub const SEALED_KEM_HEADER_CT_BYTES: usize = 1 + ML_KEM_1024_CT_BYTES;
+/// Canonical `FIP-118` tagged encapsulation key size: `kem_alg(1 = 0x02) || mlkem1024_ek(1568)`.
+pub const SEALED_EK_HEADER_BYTES: usize = 1 + ML_KEM_1024_EK_BYTES;
 /// Legacy FIPS 203 ML-KEM-768 encapsulation key and ciphertext sizes (pre-FIP-118).
 pub const ML_KEM_768_EK_BYTES: usize = 1_184;
 pub const ML_KEM_768_CT_BYTES: usize = 1_088;
@@ -196,6 +202,50 @@ pub fn validate_koala_spend_pk(spend_pk: &[u8; 32]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Validates that `ek_bytes` is a canonical FIPS 203 ML-KEM-1024 encapsulation key (including
+/// the 12-bit NTT coefficient `< 3329` check).
+pub fn validate_mlkem1024_ek(ek_bytes: &[u8]) -> Result<(), String> {
+    let key_arr = ml_kem::Key::<EncapsulationKey<MlKem1024>>::try_from(ek_bytes)
+        .map_err(|_| format!("invalid ML-KEM-1024 encapsulation key length: {}", ek_bytes.len()))?;
+    EncapsulationKey::<MlKem1024>::new(&key_arr)
+        .map_err(|_| "invalid ML-KEM-1024 encapsulation key (FIPS 203 modulus check failed)".to_string())?;
+    Ok(())
+}
+
+/// Deterministically encapsulates a 32-byte shared secret to a canonical FIPS 203 ML-KEM-1024
+/// `ek_bytes` from an explicit 32-byte seed `m` (`ML-KEM.Encaps_internal`), matching
+/// `fort_crypto::KemKeypair::encapsulate_deterministic_with_alg(KemAlg::MlKem1024, ...)`.
+pub fn encapsulate_mlkem1024_deterministic(
+    ek_bytes: &[u8],
+    seed: &[u8; 32],
+) -> Result<(Vec<u8>, [u8; 32]), String> {
+    let key_arr = ml_kem::Key::<EncapsulationKey<MlKem1024>>::try_from(ek_bytes)
+        .map_err(|_| format!("invalid ML-KEM-1024 encapsulation key length: {}", ek_bytes.len()))?;
+    let ek = EncapsulationKey::<MlKem1024>::new(&key_arr)
+        .map_err(|_| "invalid ML-KEM-1024 encapsulation key (FIPS 203 modulus check failed)".to_string())?;
+    let m = ml_kem::B32::from(*seed);
+    let (ct, ss) = ek.encapsulate_deterministic(&m);
+    let ss_arr: [u8; 32] = ss
+        .as_slice()
+        .try_into()
+        .map_err(|_| "unexpected ML-KEM-1024 shared secret size".to_string())?;
+    Ok((ct.to_vec(), ss_arr))
+}
+
+/// Derives `stealth_pk_hash` from `(spend_pk, shared_secret, blinding)` and verifies it is
+/// strictly distinct from `spend_pk` (`PQ-005`).
+pub fn derive_and_validate_stealth_pk_hash(
+    spend_pk: &[u8; 32],
+    shared_secret: &[u8; 32],
+    blinding: &[u8; 32],
+) -> Result<[u8; 32], String> {
+    let stealth_pk_hash = try_koala_derive_stealth_pk_hash_bytes(spend_pk, shared_secret, blinding)?;
+    if stealth_pk_hash == *spend_pk {
+        return Err("PQ-005: stealth_pk_hash must be distinct from raw recipient spend_pk".to_string());
+    }
+    Ok(stealth_pk_hash)
 }
 
 /// Deterministic context hash binding a Mode B `CustodyTransformAir` (`FTCSTY01`) proof,

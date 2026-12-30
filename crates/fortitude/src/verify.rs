@@ -37,6 +37,9 @@ pub struct FortscanVerifyRequest {
     pub api_key: Option<String>,
     pub storage: String,
     pub compiler: Option<String>,
+    /// Optional expected `forc` SemVer (from `--use` / `--compiler-version`) checked against
+    /// `forc --version` (`FOUNDRY-008`).
+    pub expected_compiler_version: Option<String>,
     pub compiler_sha256: Option<String>,
     pub include_paths: Vec<PathBuf>,
     pub init_args_hex: Option<String>,
@@ -162,6 +165,24 @@ pub async fn verify_contract_on_fortscan(
         .next()
         .ok_or_else(|| eyre::eyre!("no concrete contract found in `{}`", source_rel.display()))?;
 
+    if let Some(ref requested) = req.expected_compiler_version {
+        let req_norm = requested
+            .trim()
+            .strip_prefix("forc:")
+            .unwrap_or(requested.trim())
+            .trim_start_matches('v');
+        if !req_norm.is_empty() && req_norm != "forc" {
+            let actual_norm = compiled.compiler_version.trim().trim_start_matches('v');
+            if req_norm != actual_norm {
+                bail!(
+                    "requested `forc` version `{}` does not match resolved `forc` version `{}`",
+                    requested.trim(),
+                    compiled.compiler_version
+                );
+            }
+        }
+    }
+
     let mut chain_id = req.chain_id.unwrap_or(MARANAIA_CHAIN_ID);
     let local_code_hash = compiled.artifact_hash.trim_start_matches("0x").to_ascii_lowercase();
 
@@ -183,18 +204,23 @@ pub async fn verify_contract_on_fortscan(
                 rpc.base_url()
             );
         }
-        if let Some(ref remote_hash) = code_info.code_hash {
-            let clean_remote = remote_hash.trim_start_matches("0x").to_ascii_lowercase();
-            if clean_remote != local_code_hash {
-                bail!(
-                    "on-chain code commitment mismatch for `{canonical_addr}`:\n  \
-                     on-chain:   0x{clean_remote}\n  \
-                     reproduced: 0x{local_code_hash}\n\
-                     Ensure compiler version (`forc {}`) and storage mode (`{}`) match deployment.",
-                    compiled.compiler_version,
-                    compiled.storage
-                );
-            }
+        let remote_hash = code_info.code_hash.as_deref().ok_or_else(|| {
+            eyre::eyre!(
+                "RPC `{}` returned `has_code: true` without `code_hash` for `{canonical_addr}`; \
+                 refusing unverified Fortscan submission",
+                rpc.base_url()
+            )
+        })?;
+        let clean_remote = remote_hash.trim_start_matches("0x").to_ascii_lowercase();
+        if clean_remote != local_code_hash {
+            bail!(
+                "on-chain code commitment mismatch for `{canonical_addr}`:\n  \
+                 on-chain:   0x{clean_remote}\n  \
+                 reproduced: 0x{local_code_hash}\n\
+                 Ensure compiler version (`forc {}`) and storage mode (`{}`) match deployment.",
+                compiled.compiler_version,
+                compiled.storage
+            );
         }
     }
 
@@ -304,17 +330,24 @@ pub async fn verify_contract_on_fortscan(
     })
 }
 
-fn normalize_layout_for_fortscan(parsed: &Value) -> Value {
+pub fn normalize_layout_for_fortscan(parsed: &Value) -> Value {
     if let Some(storage) = parsed.get("storage").and_then(|v| v.as_array()) {
         let fields: Vec<Value> = storage
             .iter()
             .map(|f| {
-                json!({
+                let mut obj = json!({
                     "name": f["name"],
                     "type": f.get("ty").or_else(|| f.get("type")).cloned().unwrap_or(json!("uint256")),
-                    "slot": f["slot"].to_string().trim_matches('"'),
                     "offset": f.get("offset").cloned().unwrap_or(json!(0)),
-                })
+                });
+                if let Some(slot_str) = f.get("slot").and_then(|v| match v {
+                    Value::String(s) if !s.trim().is_empty() => Some(s.clone()),
+                    Value::Number(n) => Some(n.to_string()),
+                    _ => None,
+                }) {
+                    obj["slot"] = json!(slot_str);
+                }
+                obj
             })
             .collect();
         json!({

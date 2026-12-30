@@ -22,6 +22,8 @@ use std::{
 #[derive(Debug, Clone)]
 pub struct FortTestConfig {
     pub project_root: PathBuf,
+    pub src_dir: PathBuf,
+    pub test_dir: PathBuf,
     pub match_test: Option<String>,
     pub match_contract: Option<String>,
     pub match_path: Option<String>,
@@ -36,6 +38,8 @@ impl Default for FortTestConfig {
     fn default() -> Self {
         Self {
             project_root: PathBuf::from("."),
+            src_dir: PathBuf::from("src"),
+            test_dir: PathBuf::from("test"),
             match_test: None,
             match_contract: None,
             match_path: None,
@@ -122,11 +126,12 @@ pub async fn run_forlica_tests(cfg: FortTestConfig) -> Result<FortTestSuiteSumma
 
     let vm = FortitudeVm::new()?;
 
-    // Compile both `src/` (for `vm.deployArtifact(...)`) and `test/` contracts.
+    // Compile both configured `src` (for `vm.deployArtifact(...)`) and `test` directories.
     let mut all_sources = Vec::new();
-    for dir in ["src", "test"] {
-        let p = cfg.project_root.join(dir);
-        if p.exists() {
+    let mut seen_dirs = std::collections::BTreeSet::new();
+    for dir in [&cfg.src_dir, &cfg.test_dir] {
+        let p = if dir.is_absolute() { dir.clone() } else { cfg.project_root.join(dir) };
+        if p.exists() && seen_dirs.insert(p.clone()) {
             all_sources.extend(discover_forlica_sources(&p)?);
         }
     }
@@ -246,6 +251,7 @@ pub async fn run_forlica_tests(cfg: FortTestConfig) -> Result<FortTestSuiteSumma
                         fail_reason = Some(format!("constructor reverted: {reason}"));
                         break;
                     }
+                    world.lock().unwrap().cheatcodes.test_harness_addr = Some(test_addr.0);
 
                     if let Some(su) = setup_entry
                         && let Some(su_sel) = parse_selector(&su.selector)

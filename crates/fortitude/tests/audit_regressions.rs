@@ -11,7 +11,8 @@ use foundry_fortitude::{
     abi::{ParsedSignature, decode_returns, decode_value, encode_call, encode_value, fip4_selector},
     address::FortAddress,
     anvil::{
-        FORT_BASE_UNITS_PER_FORT, FortAnvilConfig, MAX_DEPLOY_CODE_BYTES,
+        ANVIL_PROTOCOL_VERSION, ANVIL_VERSION, FORT_BASE_UNITS_PER_FORT, FortAnvilConfig,
+        MAX_DEPLOY_CODE_BYTES, anvil_banner_lines, anvil_status_json,
         build_fortitude_anvil_router,
     },
     cheatcodes::{FORT_VM_ADDRESS, MS_PER_BLOCK},
@@ -24,30 +25,39 @@ use foundry_fortitude::{
         verify_compiler_sha256, verify_forc_version_output,
     },
     crypto::{
-        NATIVE_FORT_ASSET_ID, SigAlg, compute_note_commitment, sha3_256,
-        sign_deterministic_from_seed, verify_signature,
+        KEM_ALG_ML_KEM_1024, NATIVE_FORT_ASSET_ID, SEALED_EK_HEADER_BYTES,
+        SEALED_KEM_HEADER_CT_BYTES, SigAlg, compute_note_commitment,
+        encapsulate_mlkem1024_deterministic, sha3_256, sign_deterministic_from_seed,
+        verify_signature,
     },
     fmt::format_forlica_source,
     rpc::{
         build_fort_call_args, build_fort_deploy_args, build_fort_scan_args,
         discover_spendable_leaf_index, extract_fort1_address, extract_tx_hash,
-        is_strict_fort1_address, parse_spendable_leaf_index, resolve_wallet_arg,
-        validate_deploy_salt_hex, validate_rpc_url,
+        fip100_min_call_fee, fip100_min_deploy_fee, is_loopback_url, is_strict_fort1_address,
+        parse_spendable_leaf_index, resolve_wallet_arg, validate_deploy_salt_hex,
+        validate_rpc_url,
     },
     runner::{FortTestConfig, generate_fuzz_value, run_forlica_tests},
     template::scaffold_forlica_project,
-    verify::{FortscanVerifyRequest, validate_fortscan_url, verify_contract_on_fortscan},
+    verify::{
+        FortscanVerifyRequest, normalize_layout_for_fortscan, validate_fortscan_url,
+        verify_contract_on_fortscan,
+    },
     vm::{CallFrame, DEFAULT_TEST_FUEL, ExecOutcome, FortitudeVm, WorldState},
     zk::{
-        CUSTODY_CONTEXT_DOMAIN_V2, KOALA_TREE_DEPTH, KoalaOutputNote, KoalaSpendInput,
+        CUSTODY_CONTEXT_DOMAIN_V2, CustodyNoteWitness, CustodyTransformWitness,
+        CustodyUserOutputWitness, KOALA_TREE_DEPTH, KoalaOutputNote, KoalaSpendInput,
         KoalaWitness, MAX_CUSTODY_TRANSFORM_PROOF_BYTES, MAX_KOALA_LEAF_BYTES, MAX_L2_PROOF_BYTES,
-        custody_transform_verifier_id, derive_koala_public, koala_leaf_verifier_id,
+        compute_custody_transform_context_hash_v2_raw, custody_transform_verifier_id,
+        derive_custody_transform_public, derive_koala_public, koala_leaf_verifier_id,
         l2::{
             DigestSrc, Fip114L2Witness, Fip114Op, Fip114Program, MAX_L2_REGS, MAX_L2_VALS,
             prove_fip114_l2, prove_fip114_l2_v2,
         },
-        p2_sponge_v2, prove_koala_shielded_leaf, validate_koala_witness, verify_host_stark_with_l2,
-        verify_host_stark_with_l2_and_context, verify_koala_shielded_leaf,
+        p2_sponge_v2, prove_custody_transform, prove_koala_shielded_leaf,
+        validate_koala_witness, verify_host_stark_with_l2, verify_host_stark_with_l2_and_context,
+        verify_koala_shielded_leaf,
     },
 };
 use p3_field::PrimeCharacteristicRing;
@@ -210,6 +220,7 @@ contract Main {
             storage: "slots".into(),
             compiler: None,
             compiler_sha256: None,
+            expected_compiler_version: None,
             include_paths: Vec::new(),
             init_args_hex: None,
             deploy_height: None,
@@ -312,8 +323,8 @@ contract CryptoVerifier {
         return crypto.verifyMlDsa65(pk, msgBytes, sig);
     }
 
-    function checkStark(bytes32 vid, bytes memory proofLo, bytes memory proofHi, bytes memory pubInputs) external view returns (bool) {
-        return zk.verify(vid, abi.encodePacked(proofLo, proofHi), pubInputs);
+    function checkStark(bytes32 vid, bytes memory p0, bytes memory p1, bytes memory p2, bytes memory pubInputs) external view returns (bool) {
+        return zk.verify(vid, abi.encodePacked(p0, p1, p2), pubInputs);
     }
 }
 "#;
@@ -397,12 +408,13 @@ contract CryptoVerifier {
     }
 
     // STARK check via `zk.verify` inside VM: forged dummy proof MUST return false (`[0]`),
-    // real v0.8.7 q=20 Plonky3 proof MUST return true (`[1]`).
-    let sig_stark = ParsedSignature::parse("checkStark(bytes32,bytes,bytes,bytes)(bool)").unwrap();
+    // real v0.9.0 FTL2ST02 proof MUST return true (`[1]`), legacy FTL2ST01 MUST fail (`[0]`).
+    let sig_stark = ParsedSignature::parse("checkStark(bytes32,bytes,bytes,bytes,bytes)(bool)").unwrap();
     let forged_stark = encode_call(
         &sig_stark,
         &[
             format!("0x{}", hex::encode(verifier_id)),
+            format!("0x{}", hex::encode([0xFFu8; 32])),
             format!("0x{}", hex::encode([0xFFu8; 32])),
             format!("0x{}", hex::encode([0xFFu8; 32])),
             format!("0x{}", hex::encode(&stmt_bytes)),
@@ -430,14 +442,56 @@ contract CryptoVerifier {
         other => panic!("expected forged stark to return false, got {other:?}"),
     }
 
-    let mid = proof_bytes.len() / 2;
-    let valid_stark = encode_call(
+    // Legacy FTL2ST01 inside FortitudeVm MUST fail closed (FOUNDRY-001: v2 required in verify-stark).
+    let c1 = proof_bytes.len() / 3;
+    let c2 = (proof_bytes.len() * 2) / 3;
+    let legacy_stark = encode_call(
         &sig_stark,
         &[
             format!("0x{}", hex::encode(verifier_id)),
-            format!("0x{}", hex::encode(&proof_bytes[..mid])),
-            format!("0x{}", hex::encode(&proof_bytes[mid..])),
+            format!("0x{}", hex::encode(&proof_bytes[..c1])),
+            format!("0x{}", hex::encode(&proof_bytes[c1..c2])),
+            format!("0x{}", hex::encode(&proof_bytes[c2..])),
             format!("0x{}", hex::encode(&stmt_bytes)),
+        ],
+    )
+    .unwrap();
+    let legacy_res = vm
+        .execute_call(
+            world.clone(),
+            CallFrame {
+                contract_address: addr.0,
+                caller_tag: [0xBBu8; 32],
+                disclosed_value: None,
+                attached_value_commitment: [0u8; 32],
+                is_static: true,
+                depth: 0,
+            },
+            legacy_stark,
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+    match legacy_res {
+        ExecOutcome::Success { output, .. } => {
+            assert_eq!(output, vec![0], "FOUNDRY-001: legacy FTL2ST01 must return false inside VM");
+        }
+        other => panic!("expected legacy v1 stark to return false, got {other:?}"),
+    }
+
+    // Real v0.9.0 FTL2ST02/FTL2PF02 proof bound to chain_id=4314 and `addr` MUST return true (`[1]`).
+    let (proof_v2, stmt_v2, _desc_v2, verifier_id_v2) =
+        prove_fip114_l2_v2(&prog, &witness, &[expected_pub], 4314, &addr.0, [7u8; 32]).unwrap();
+    let v1_c = proof_v2.len() / 3;
+    let v2_c = (proof_v2.len() * 2) / 3;
+    let valid_stark = encode_call(
+        &sig_stark,
+        &[
+            format!("0x{}", hex::encode(verifier_id_v2)),
+            format!("0x{}", hex::encode(&proof_v2[..v1_c])),
+            format!("0x{}", hex::encode(&proof_v2[v1_c..v2_c])),
+            format!("0x{}", hex::encode(&proof_v2[v2_c..])),
+            format!("0x{}", hex::encode(&stmt_v2)),
         ],
     )
     .unwrap();
@@ -459,7 +513,7 @@ contract CryptoVerifier {
         .unwrap();
     match valid_res {
         ExecOutcome::Success { output, .. } => assert_eq!(output, vec![1]),
-        other => panic!("expected valid Plonky3 stark to return true, got {other:?}"),
+        other => panic!("expected valid Plonky3 FTL2ST02 stark to return true, got {other:?}"),
     }
 }
 
@@ -1295,7 +1349,7 @@ fn foundry_007_and_grok_002_fort_cli_argv_and_wallet_resolution() {
         4314,
         "slots",
         true,
-        Some(&[0, 0, 0, 0]),
+        Some(Path::new("/tmp/init_calldata.bin")),
         Some("0x1111111111111111111111111111111111111111111111111111111111111111"),
         Some(5_000_000),
         Some(50_000_000),
@@ -1307,7 +1361,8 @@ fn foundry_007_and_grok_002_fort_cli_argv_and_wallet_resolution() {
     assert!(deploy_args.contains(&"--storage".to_string()));
     assert!(deploy_args.contains(&"--chain-id".to_string()));
     assert!(deploy_args.contains(&"--creator-init".to_string()));
-    assert!(deploy_args.contains(&"--init-calldata".to_string()));
+    assert!(deploy_args.contains(&"--init-calldata-file".to_string()));
+    assert!(!deploy_args.contains(&"--init-calldata".to_string()));
 
     let call_args = build_fort_call_args(
         "https://rpc.testnet-maranaia.fortitude.grexie.com",
@@ -1660,7 +1715,7 @@ contract InvariantSuiteTest is FortTest {
         .await
         .unwrap();
         assert_eq!(tpl_summary.failed, 0, "forlica-template failures: {:?}", tpl_summary.results);
-        assert_eq!(tpl_summary.passed, 5, "expected all 5 tests in forlica-template to pass");
+        assert_eq!(tpl_summary.passed, 8, "expected all 8 tests in forlica-template to pass");
     }
 }
 
@@ -2323,6 +2378,7 @@ async fn reaudit_defects_4_5_and_nits_settings_import_order_symlink_cycle_and_up
         storage: "slots".into(),
         compiler: Some("forc".into()),
         compiler_sha256: Some("0".repeat(64)),
+        expected_compiler_version: None,
         include_paths: Vec::new(),
         init_args_hex: None,
         deploy_height: None,
@@ -2830,8 +2886,11 @@ roots = ["src"]
             "FORTITUDE_ALLOW_UNSUPPORTED_FORC=1\n",
             "PATH=/tmp/evil_forc_dir\n",
             "LD_PRELOAD=/tmp/evil_preload.so\n",
+            "LD_AUDIT=/tmp/evil_audit.so\n",
             "DYLD_INSERT_LIBRARIES=/tmp/evil_insert.dylib\n",
             "DYLD_LIBRARY_PATH=/tmp/evil_dyld\n",
+            "DYLD_FALLBACK_LIBRARY_PATH=/tmp/evil_dyld_fallback\n",
+            "DYLD_FRAMEWORK_PATH=/tmp/evil_dyld_fw\n",
             "LD_LIBRARY_PATH=/tmp/evil_ld\n",
             "FOUNDRY_001_BENIGN_VAR=safe_value\n",
         ),
@@ -3333,4 +3392,960 @@ contract InlineDeferGasCap {
         }
         other => panic!("completed() failed: {other:?}"),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Wave 4 M3 regressions: FOUNDRY-001..008, PQ-005, Codex FOUNDRY-01, DEFERRED-001/002
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn w4_m3_pq_005_and_foundry_002_sealed_mlkem1024_and_mode_b_v2() {
+    use foundry_fortitude::crypto::validate_mlkem1024_ek;
+    use foundry_fortitude::zk::{koala_compute_custody_note_commitment, koala_digest_to_bytes32, koala_derive_spend_pk_bytes, koala_compute_value_commitment, koala_target_contract_to_digest, verify_custody_transform};
+    use ml_kem::{DecapsulationKey, KeyExport, MlKem1024, Seed};
+
+    assert_eq!(SEALED_KEM_HEADER_CT_BYTES, 1_569);
+
+    // 1. Sealed-note envelope size must be strictly 1,569 B (0x02 || mlkem1024_ct[1568]).
+    let dir = tempfile::tempdir().unwrap();
+    let src = r#"
+pragma forlica ^0.8.4;
+
+contract SealedTester {
+    function deposit() external returns (uint128) {
+        return custody.accept();
+    }
+
+    function emitSealed(uint128 amt, bytes memory envBytes) external returns (bytes32) {
+        return custody.emitSealedOutput(amt, envBytes);
+    }
+
+    function emitPush(bytes memory recipientEk, bytes32 spendPk, uint128 amt, bytes memory memo) external {
+        shielded.emitNote(recipientEk, spendPk, amt, memo);
+    }
+}
+"#;
+    let contract = compile_inline(dir.path(), "src/SealedTester.for", src, "SealedTester");
+    let vm = FortitudeVm::new().unwrap();
+    let world = Arc::new(Mutex::new(WorldState::new()));
+    let (addr, _, _) = vm
+        .deploy_contract(
+            world.clone(),
+            [0x10u8; 32],
+            [0u8; 32],
+            contract.component_wasm,
+            None,
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+
+    // Fund Mode A custody so emitSealedOutput and shielded.emitNote can spend from custody.
+    let fund_res = vm
+        .execute_call(
+            world.clone(),
+            CallFrame {
+                contract_address: addr.0,
+                caller_tag: [0x20u8; 32],
+                disclosed_value: Some(1_000_000),
+                attached_value_commitment: [0u8; 32],
+                is_static: false,
+                depth: 0,
+            },
+            fip4_selector("deposit()").to_vec(),
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(fund_res, ExecOutcome::Success { .. }));
+
+    // Canonical KoalaBear spend_pk + blinding.
+    let canonical_spend_pk = koala_derive_spend_pk_bytes(&[0x55u8; 32]);
+    let mut canonical_blinding = [0u8; 32];
+    canonical_blinding[0] = 0x11;
+
+    // 1813-byte sealed envelope: spend_pk(32) || blinding(32) || kem_ct(1569: 0x02||ct) || aead(180).
+    let sig_sealed = ParsedSignature::parse("emitSealed(uint128,bytes)(bytes32)").unwrap();
+
+    // Wrong version byte (0x01 || 1568 bytes) inside 1813-byte envelope must REVERT.
+    let mut bad_env = Vec::with_capacity(1813);
+    bad_env.extend_from_slice(&canonical_spend_pk);
+    bad_env.extend_from_slice(&canonical_blinding);
+    bad_env.push(0x01);
+    bad_env.extend(std::iter::repeat_n(0xAAu8, 1568));
+    bad_env.extend(std::iter::repeat_n(0xBBu8, 180));
+    assert_eq!(bad_env.len(), 1813);
+    let bad_alg_res = vm
+        .execute_call(
+            world.clone(),
+            CallFrame {
+                contract_address: addr.0,
+                caller_tag: [0x20u8; 32],
+                disclosed_value: None,
+                attached_value_commitment: [0u8; 32],
+                is_static: false,
+                depth: 0,
+            },
+            encode_call(&sig_sealed, &["1000".into(), format!("0x{}", hex::encode(&bad_env))]).unwrap(),
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+    assert!(!matches!(bad_alg_res, ExecOutcome::Success { .. }), "0x01 alg byte must reject");
+
+    // Valid 1,813-byte envelope with 1,569-byte 0x02 || mlkem1024_ct must SUCCEED.
+    let mut good_env = Vec::with_capacity(1813);
+    good_env.extend_from_slice(&canonical_spend_pk);
+    good_env.extend_from_slice(&canonical_blinding);
+    good_env.push(KEM_ALG_ML_KEM_1024);
+    good_env.extend(std::iter::repeat_n(0x33u8, 1568));
+    good_env.extend(std::iter::repeat_n(0x44u8, 180));
+    let ok_sealed = vm
+        .execute_call(
+            world.clone(),
+            CallFrame {
+                contract_address: addr.0,
+                caller_tag: [0x20u8; 32],
+                disclosed_value: None,
+                attached_value_commitment: [0u8; 32],
+                is_static: false,
+                depth: 0,
+            },
+            encode_call(&sig_sealed, &["1000".into(), format!("0x{}", hex::encode(&good_env))]).unwrap(),
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(ok_sealed, ExecOutcome::Success { .. }),
+        "1,569-byte 0x02 || ML-KEM-1024 ct must succeed: {ok_sealed:?}"
+    );
+
+    // 2. FIPS 203 ML-KEM-1024 deterministic push note check: non-canonical NTT limb >= 3329 reverts.
+    let dk = DecapsulationKey::<MlKem1024>::from_seed(Seed::from([0x42u8; 64]));
+    let ek_raw: Vec<u8> = dk.encapsulation_key().to_bytes().as_slice().to_vec();
+    assert_eq!(ek_raw.len(), 1568);
+    assert!(validate_mlkem1024_ek(&ek_raw).is_ok());
+    let mut ek_prefixed = Vec::with_capacity(SEALED_EK_HEADER_BYTES);
+    ek_prefixed.push(KEM_ALG_ML_KEM_1024);
+    ek_prefixed.extend_from_slice(&ek_raw);
+
+    let (ct_expected, ss) = encapsulate_mlkem1024_deterministic(&ek_raw, &[0x77u8; 32]).unwrap();
+    assert_eq!(ss.len(), 32);
+    assert_eq!(ct_expected.len(), 1568);
+
+    let sig_push = ParsedSignature::parse("emitPush(bytes,bytes32,uint128,bytes)").unwrap();
+    let ok_push = vm
+        .execute_call(
+            world.clone(),
+            CallFrame {
+                contract_address: addr.0,
+                caller_tag: [0x20u8; 32],
+                disclosed_value: None,
+                attached_value_commitment: [0u8; 32],
+                is_static: false,
+                depth: 0,
+            },
+            encode_call(
+                &sig_push,
+                &[
+                    format!("0x{}", hex::encode(&ek_prefixed)),
+                    format!("0x{}", hex::encode(canonical_spend_pk)),
+                    "2000".into(),
+                    format!("0x{}", hex::encode([0x77u8; 32])),
+                ],
+            )
+            .unwrap(),
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(ok_push, ExecOutcome::Success { .. }), "valid 0x02||ek push failed: {ok_push:?}");
+
+    // Inject non-canonical 12-bit coefficient 3329 = 0xD01 in first 3 bytes (little-endian pair: 0x01, 0x0D).
+    let mut bad_ek = ek_prefixed.clone();
+    bad_ek[1] = 0x01;
+    bad_ek[2] = 0x0D;
+    assert!(validate_mlkem1024_ek(&bad_ek[1..]).is_err());
+    let bad_push = vm
+        .execute_call(
+            world.clone(),
+            CallFrame {
+                contract_address: addr.0,
+                caller_tag: [0x20u8; 32],
+                disclosed_value: None,
+                attached_value_commitment: [0u8; 32],
+                is_static: false,
+                depth: 0,
+            },
+            encode_call(
+                &sig_push,
+                &[
+                    format!("0x{}", hex::encode(&bad_ek)),
+                    format!("0x{}", hex::encode(canonical_spend_pk)),
+                    "2000".into(),
+                    format!("0x{}", hex::encode([0x77u8; 32])),
+                ],
+            )
+            .unwrap(),
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+    assert!(
+        !matches!(bad_push, ExecOutcome::Success { .. }),
+        "PQ-005: FIPS 203 >= 3329 ek must revert in push note"
+    );
+
+    // 3. FOUNDRY-002: Mode B custody transform v2 context hash bound to (chain_id, genesis_hash).
+    let (chain_id, genesis_hash) = {
+        let g = world.lock().unwrap();
+        (g.chain_id, g.genesis_hash)
+    };
+    let in_blinding = [F::from_u32(1); 8];
+    let out_blinding = [F::from_u32(2); 8];
+    let user_owner = [F::from_u32(3); 8];
+    let user_blinding = [F::from_u32(4); 8];
+    let cw = CustodyTransformWitness {
+        in_notes: [
+            CustodyNoteWitness { active: true, value: 5_000, blinding: in_blinding },
+            CustodyNoteWitness::default(),
+        ],
+        attached: CustodyNoteWitness::default(),
+        out_notes: [
+            CustodyNoteWitness { active: true, value: 2_000, blinding: out_blinding },
+            CustodyNoteWitness::default(),
+        ],
+        user_outputs: [
+            CustodyUserOutputWitness {
+                active: true,
+                owner_pk: user_owner,
+                value: 3_000,
+                blinding: user_blinding,
+            },
+            CustodyUserOutputWitness::default(),
+        ],
+        burn_amount: 0,
+    };
+    let native = [F::ZERO; 8];
+    let c_dig = koala_target_contract_to_digest(&addr.0);
+    let in_cm = koala_digest_to_bytes32(&koala_compute_custody_note_commitment(
+        &c_dig,
+        &koala_compute_value_commitment(&native, 5_000, &in_blinding),
+    ));
+    let out_val_cm = koala_digest_to_bytes32(&koala_compute_value_commitment(&native, 2_000, &out_blinding));
+    let user_cm = compute_note_commitment(
+        3_000,
+        &NATIVE_FORT_ASSET_ID,
+        &koala_digest_to_bytes32(&user_owner),
+        &koala_digest_to_bytes32(&user_blinding),
+    );
+    let uo_1_raw_ct = vec![0x61u8; 1568];
+    let ctx_v2 = compute_custody_transform_context_hash_v2_raw(
+        chain_id,
+        &genesis_hash,
+        &addr.0,
+        &[in_cm],
+        false,
+        &[out_val_cm],
+        &[(user_cm, &uo_1_raw_ct, [0x12, 0x34, 0x56, 0x78], [0x99u8; 32], &[0xAAu8; 144])],
+        0,
+    )
+    .unwrap();
+    let pub_ct = derive_custody_transform_public(&cw, &addr.0, &ctx_v2);
+    let proof_ct = prove_custody_transform(&cw, &pub_ct, [0x77u8; 32]).unwrap();
+    assert!(
+        verify_custody_transform(&proof_ct, &pub_ct).is_ok(),
+        "FOUNDRY-002: valid v2 Mode B custody transform must verify"
+    );
+
+    // Proof generated under genesis_hash MUST fail verification under different genesis_hash or chain_id.
+    let ctx_wrong_genesis = compute_custody_transform_context_hash_v2_raw(
+        chain_id,
+        &[0xEEu8; 32],
+        &addr.0,
+        &[in_cm],
+        false,
+        &[out_val_cm],
+        &[(user_cm, &uo_1_raw_ct, [0x12, 0x34, 0x56, 0x78], [0x99u8; 32], &[0xAAu8; 144])],
+        0,
+    )
+    .unwrap();
+    let pub_wrong_genesis = derive_custody_transform_public(&cw, &addr.0, &ctx_wrong_genesis);
+    assert!(
+        verify_custody_transform(&proof_ct, &pub_wrong_genesis).is_err(),
+        "FOUNDRY-002: Mode B transform proof must fail for mismatched genesis_hash"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn w4_m3_foundry_004_deferred_option1_monetization_and_anvil_pre_block_ordering() {
+    let dir = tempfile::tempdir().unwrap();
+    let defer_src = r#"
+pragma forlica ^0.8.4;
+
+contract DeferredHarness {
+    uint256 public counter;
+
+    function bump() public {
+        counter += 1;
+    }
+
+    function scheduleSelf(uint64 executeAt, uint64 fuel) public payable {
+        defer(executeAt, fuel) {
+            this.counter += 1;
+        }
+    }
+
+    function scheduleNestedPayload(tag32 target, bytes memory payload) external returns (bool) {
+        (bool ok, bytes memory _r) = target.call(payload);
+        return ok;
+    }
+
+    function scheduleRecurring(uint64 t1, uint64 t2, uint64 nestedFuel) external {
+        defer(t1, 300000) {
+            this.counter += 1;
+            defer(t2, nestedFuel) {
+                this.counter += 1;
+            }
+        }
+    }
+
+    function fundCustody() external returns (uint128) {
+        return custody.accept();
+    }
+}
+"#;
+    let contract = compile_inline(dir.path(), "src/DeferredHarness.for", defer_src, "DeferredHarness");
+    let vm = FortitudeVm::new().unwrap();
+    let world = Arc::new(Mutex::new(WorldState::new()));
+    let (addr_a, _, _) = vm
+        .deploy_contract(
+            world.clone(),
+            [0x10u8; 32],
+            [0u8; 32],
+            contract.component_wasm.clone(),
+            None,
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+    let (addr_b, _, _) = vm
+        .deploy_contract(
+            world.clone(),
+            [0x10u8; 32],
+            [1u8; 32],
+            contract.component_wasm.clone(),
+            None,
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+
+    // Fund addr_a custody with 10_000_000_000 base units for nested timer test.
+    vm.execute_call(
+        world.clone(),
+        CallFrame {
+            contract_address: addr_a.0,
+            caller_tag: [0x20u8; 32],
+            disclosed_value: Some(10_000_000_000),
+            attached_value_commitment: [0u8; 32],
+            is_static: false,
+            depth: 0,
+        },
+        fip4_selector("fundCustody()").to_vec(),
+        DEFAULT_TEST_FUEL,
+    )
+    .await
+    .unwrap();
+
+    let sig_sched = ParsedSignature::parse("scheduleSelf(uint64,uint64)").unwrap();
+    let sig_nested = ParsedSignature::parse("scheduleNestedPayload(tag32,bytes)(bool)").unwrap();
+    let sig_recurring = ParsedSignature::parse("scheduleRecurring(uint64,uint64,uint64)").unwrap();
+    let t0 = world.lock().unwrap().cheatcodes.block_timestamp_ms;
+
+    // 1. MONETARY-008: Sponsored tx future defer MUST revert.
+    world.lock().unwrap().cheatcodes.active_gas_sponsor = Some([0x99u8; 32]);
+    let sponsored_res = vm
+        .execute_call(
+            world.clone(),
+            CallFrame {
+                contract_address: addr_a.0,
+                caller_tag: [0x20u8; 32],
+                disclosed_value: None,
+                attached_value_commitment: [0u8; 32],
+                is_static: false,
+                depth: 0,
+            },
+            encode_call(&sig_sched, &[format!("{}", t0 + 5_000), "500000".into()]).unwrap(),
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+    world.lock().unwrap().cheatcodes.active_gas_sponsor = None;
+    assert!(
+        !matches!(sponsored_res, ExecOutcome::Success { .. }),
+        "MONETARY-008: sponsored tx must not schedule future defer"
+    );
+
+    // 2. MONETARY-008: Nested cross-contract callee future defer MUST fail cleanly.
+    let inner_payload = encode_call(&sig_sched, &[format!("{}", t0 + 5_000), "500000".into()]).unwrap();
+    let cross_nested_res = vm
+        .execute_call(
+            world.clone(),
+            CallFrame {
+                contract_address: addr_a.0,
+                caller_tag: [0x20u8; 32],
+                disclosed_value: None,
+                attached_value_commitment: [0u8; 32],
+                is_static: false,
+                depth: 0,
+            },
+            encode_call(
+                &sig_nested,
+                &[format!("0x{}", hex::encode(addr_b.0)), format!("0x{}", hex::encode(&inner_payload))],
+            )
+            .unwrap(),
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+    match cross_nested_res {
+        ExecOutcome::Success { output, .. } => {
+            assert_eq!(output, vec![0], "MONETARY-008: cross-contract nested callee future defer must return false/revert");
+        }
+        ExecOutcome::Reverted { .. } => {}
+    }
+
+    // 3. CONSENSUS-010: Horizon surcharge (~365 days) and overflow spill past 64 timers on one slot.
+    let t_far = t0 + 365 * 86_400_000;
+    let far_res = vm
+        .execute_call(
+            world.clone(),
+            CallFrame {
+                contract_address: addr_a.0,
+                caller_tag: [0x20u8; 32],
+                disclosed_value: None,
+                attached_value_commitment: [0u8; 32],
+                is_static: false,
+                depth: 0,
+            },
+            encode_call(&sig_sched, &[t_far.to_string(), "300000".into()]).unwrap(),
+            20_000_000,
+        )
+        .await
+        .unwrap();
+    match far_res {
+        ExecOutcome::Success { fuel_used, .. } => {
+            assert!(
+                fuel_used > 4_380_000,
+                "CONSENSUS-010: 365d horizon surcharge should exceed 4.38M fuel, got {fuel_used}"
+            );
+        }
+        other => panic!("365d defer failed: {other:?}"),
+    }
+
+    // Spill onto nearby slot at 120s out: schedule 66 timers on same second -> all 66 succeed (spill up to +60s).
+    let t_crowd = t0 + 120_000;
+    for i in 0..66 {
+        let res = vm
+            .execute_call(
+                world.clone(),
+                CallFrame {
+                    contract_address: addr_a.0,
+                    caller_tag: [0x20u8; 32],
+                    disclosed_value: None,
+                    attached_value_commitment: [0u8; 32],
+                    is_static: false,
+                    depth: 0,
+                },
+                encode_call(&sig_sched, &[t_crowd.to_string(), "100000".into()]).unwrap(),
+                200_000_000,
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(res, ExecOutcome::Success { .. }),
+            "CONSENSUS-010: spill timer #{i} failed: {res:?}"
+        );
+    }
+
+    // 4. DEFERRED-001 Option 1: Wallet-funded top-level timer burns 100% of unused prepaid_fort.
+    // Self-nested timer (funded_from_custody == true) refunds unused remainder to contract custody.
+    let mut w_opt1 = WorldState::new();
+    w_opt1.cheatcodes.block_timestamp_ms = 1_000_000;
+    w_opt1.tx_hash = [0xAAu8; 32];
+    let world_opt1 = Arc::new(Mutex::new(w_opt1));
+    let (h_addr, _, _) = vm
+        .deploy_contract(
+            world_opt1.clone(),
+            [0x10u8; 32],
+            [2u8; 32],
+            contract.component_wasm.clone(),
+            None,
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+    vm.execute_call(
+        world_opt1.clone(),
+        CallFrame {
+            contract_address: h_addr.0,
+            caller_tag: [0x20u8; 32],
+            disclosed_value: Some(100_000_000_000_000),
+            attached_value_commitment: [0u8; 32],
+            is_static: false,
+            depth: 0,
+        },
+        fip4_selector("fundCustody()").to_vec(),
+        DEFAULT_TEST_FUEL,
+    )
+    .await
+    .unwrap();
+    let custody_before = world_opt1.lock().unwrap().custody_balances(&h_addr.0).unwrap().0;
+
+    // Schedule wallet-funded top-level timer with 5_000_000 fuel (large prepaid_fort).
+    let wallet_timer_res = vm
+        .execute_call(
+            world_opt1.clone(),
+            CallFrame {
+                contract_address: h_addr.0,
+                caller_tag: [0x20u8; 32],
+                disclosed_value: None,
+                attached_value_commitment: [0u8; 32],
+                is_static: false,
+                depth: 0,
+            },
+            encode_call(&sig_sched, &["1005000".into(), "5000000".into()]).unwrap(),
+            20_000_000,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(wallet_timer_res, ExecOutcome::Success { .. }));
+    let wallet_prepaid = {
+        let g = world_opt1.lock().unwrap();
+        let entry = g.deferred_executions.values().next().unwrap();
+        assert!(!entry.funded_from_custody);
+        entry.prepaid_fort
+    };
+    assert!(wallet_prepaid > 0);
+
+    world_opt1.lock().unwrap().cheatcodes.block_timestamp_ms = 1_010_000;
+    let settled = vm.process_due_deferred(world_opt1.clone()).await.unwrap();
+    assert_eq!(settled, 1);
+    {
+        let g = world_opt1.lock().unwrap();
+        assert_eq!(
+            g.custody_balances(&h_addr.0).unwrap().0,
+            custody_before,
+            "DEFERRED-001 Option 1: wallet-funded timer MUST NOT credit unused fuel to contract custody"
+        );
+        assert_eq!(
+            g.deferred_fee_burned, wallet_prepaid,
+            "DEFERRED-001 Option 1: wallet-funded timer must burn 100% of prepaid_fort"
+        );
+    }
+
+    // Now test Phase 0 custody-funded nested timer (`funded_from_custody == true`): unused remainder refunds to custody!
+    world_opt1.lock().unwrap().tx_hash = [0xBBu8; 32];
+    let outer_recurring_res = vm
+        .execute_call(
+            world_opt1.clone(),
+            CallFrame {
+                contract_address: h_addr.0,
+                caller_tag: [0x20u8; 32],
+                disclosed_value: None,
+                attached_value_commitment: [0u8; 32],
+                is_static: false,
+                depth: 0,
+            },
+            encode_call(&sig_recurring, &["1015000".into(), "1025000".into(), "5000000".into()]).unwrap(),
+            20_000_000,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(outer_recurring_res, ExecOutcome::Success { .. }));
+    assert!(!world_opt1.lock().unwrap().deferred_executions.values().next().unwrap().funded_from_custody);
+
+    // Fire outer timer at 1_020_000 -> queues custody-funded nested timer for 1_025_000 (`funded_from_custody == true`).
+    world_opt1.lock().unwrap().cheatcodes.block_timestamp_ms = 1_020_000;
+    let outer_settled = vm.process_due_deferred(world_opt1.clone()).await.unwrap();
+    assert_eq!(outer_settled, 1);
+
+    let (nested_prepaid, custody_after_reserve) = {
+        let g = world_opt1.lock().unwrap();
+        let entry = g.deferred_executions.values().next().unwrap();
+        assert!(entry.funded_from_custody);
+        (entry.prepaid_fort, g.custody_balances(&h_addr.0).unwrap().0)
+    };
+    assert_eq!(custody_after_reserve, custody_before - nested_prepaid);
+
+    world_opt1.lock().unwrap().cheatcodes.block_timestamp_ms = 1_030_000;
+    vm.process_due_deferred(world_opt1.clone()).await.unwrap();
+    let custody_after_settle = world_opt1.lock().unwrap().custody_balances(&h_addr.0).unwrap().0;
+    assert!(
+        custody_after_settle > custody_after_reserve && custody_after_settle < custody_before,
+        "DEFERRED-001 Option 1: custody-funded timer should refund unused remainder ({custody_after_reserve} < {custody_after_settle} < {custody_before})"
+    );
+
+    // 5. Anvil Phase 0 pre-block deferred execution BEFORE user tx!
+    let (router, _world, _devs) =
+        build_fortitude_anvil_router(&FortAnvilConfig { port: 0, chain_id: 4314, ..Default::default() })
+            .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local_addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let base = format!("http://{local_addr}");
+    let client = reqwest::Client::new();
+
+    let deployed_json: Value = client
+        .post(format!("{base}/deploy"))
+        .json(&json!({
+            "caller_tag_hex": format!("0x{}", hex::encode([0x10u8; 32])),
+            "salt_hex": format!("0x{}", hex::encode([0x05u8; 32])),
+            "wasm_hex": format!("0x{}", hex::encode(&contract.component_wasm)),
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let anvil_addr = deployed_json["address"].as_str().unwrap().to_string();
+
+    let status_json: Value =
+        client.get(format!("{base}/status")).send().await.unwrap().json().await.unwrap();
+    let ts_now = status_json["timestamp_ms"].as_u64().unwrap();
+
+    // Schedule defer at ts_now + 200 (Anvil block advances +300ms on next /tx!).
+    let sched_payload = encode_call(&sig_sched, &[format!("{}", ts_now + 200), "500000".into()]).unwrap();
+    let sched_json: Value = client
+        .post(format!("{base}/tx"))
+        .json(&json!({
+            "to": anvil_addr,
+            "data_hex": format!("0x{}", hex::encode(&sched_payload)),
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sched_json["status"], "success");
+
+    // Next /tx advances timestamp by +300ms, executes Phase 0 timer (counter -> 1) BEFORE user bump() (counter -> 2)!
+    let bump_json: Value = client
+        .post(format!("{base}/tx"))
+        .json(&json!({
+            "to": anvil_addr,
+            "data_hex": format!("0x{}", hex::encode(fip4_selector("bump()"))),
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bump_json["status"], "success");
+
+    let st_after: Value =
+        client.get(format!("{base}/status")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(st_after["pending_deferred"], 0);
+
+    let call_json: Value = client
+        .post(format!("{base}/call"))
+        .json(&json!({
+            "to": anvil_addr,
+            "data_hex": format!("0x{}", hex::encode(fip4_selector("counter()"))),
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let out_bytes = hex::decode(call_json["output_hex"].as_str().unwrap().trim_start_matches("0x")).unwrap();
+    assert_eq!(decode_returns(&["uint256".into()], &out_bytes).unwrap(), vec!["2"]);
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn w4_m3_foundry_003_005_006_007_008_and_codex_01() {
+    use foundry_config::{FORTITUDE_MAINNET_RPC_URL, builtin_rpc_url};
+    use foundry_fortitude::{default_rpc_url_for_chain_id, resolve_fortitude_rpc};
+
+    // 1. FOUNDRY-006: Mainnet RPC host consistency.
+    assert_eq!(MAINNET_RPC_URL, "https://rpc.mainnet.fortitude.grexie.com");
+    assert_eq!(FORTITUDE_MAINNET_RPC_URL, "https://rpc.mainnet.fortitude.grexie.com");
+    assert_eq!(builtin_rpc_url("fortitude"), Some("https://rpc.mainnet.fortitude.grexie.com"));
+    assert_eq!(
+        resolve_fortitude_rpc(Some("fortitude"), None),
+        "https://rpc.mainnet.fortitude.grexie.com"
+    );
+    assert_eq!(
+        default_rpc_url_for_chain_id(Some(4134)),
+        "https://rpc.mainnet.fortitude.grexie.com"
+    );
+
+    // 2. FOUNDRY-003: Simulation fast path strictly loopback-only; URL userinfo rejected.
+    assert!(is_loopback_url("http://127.0.0.1:8545"));
+    assert!(is_loopback_url("http://localhost:8545"));
+    assert!(is_loopback_url("http://[::1]:8545"));
+    assert!(!is_loopback_url("https://rpc.mainnet.fortitude.grexie.com"));
+    assert!(!is_loopback_url("https://127.0.0.1.evil.example:8545"));
+    assert!(validate_rpc_url("https://user:pass@127.0.0.1:8545").is_err());
+
+    // Codex FOUNDRY-01: banner, anvil_status_json & /status share V17 and 0.9.0.
+    let cfg = FortAnvilConfig { port: 0, chain_id: 4314, ..Default::default() };
+    let (router, world_arc, dev_accounts) = build_fortitude_anvil_router(&cfg).unwrap();
+    let banner = anvil_banner_lines(&cfg, &dev_accounts, "127.0.0.1:8545".parse().unwrap()).join("\n");
+    assert!(banner.contains("v0.9.0") && !banner.contains("0.9.0-rc1") && banner.contains("V17"));
+    {
+        let w = world_arc.lock().unwrap();
+        let st_direct = anvil_status_json(cfg.chain_id, &w);
+        assert_eq!(st_direct["protocol_version"], 17);
+        assert_eq!(st_direct["version"], ANVIL_VERSION);
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local_addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let base = format!("http://{local_addr}");
+    let client = reqwest::Client::new();
+
+    let st_json: Value =
+        client.get(format!("{base}/status")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(st_json["version"], ANVIL_VERSION);
+    assert_eq!(st_json["protocol_version"], ANVIL_PROTOCOL_VERSION);
+    assert_eq!(st_json["protocol_version"], 17);
+
+    // 3. FOUNDRY-005: FIP-100 minimum deploy & call fees (creator_init adds +40 metadata bytes).
+    assert_eq!(fip100_min_deploy_fee(10_000, false), 250_000_000_000 + 10_000_000_000);
+    assert_eq!(fip100_min_deploy_fee(10_000, true), 250_000_000_000 + 10_040_000_000);
+    assert_eq!(fip100_min_call_fee(None), 2_000_000_000_000);
+    assert_eq!(fip100_min_call_fee(Some(500)), 100_000_000_000);
+    assert_eq!(fip100_min_call_fee(Some(100_500)), 100_500_000_000);
+
+    // 4. FOUNDRY-007: Creator-init authorization + EIP-3529 slot-clear refund + Anvil HTTP 400 + /storage schema.
+    let dir = tempfile::tempdir().unwrap();
+    let src = r#"
+pragma forlica ^0.8.4;
+
+contract InitAndRefund {
+    uint256 public val;
+    tag32 public owner;
+
+    constructor(uint256 v) {
+        owner = msg.sender;
+        val = v;
+    }
+
+    function setAndClear() external {
+        val = 999;
+        val = 0;
+    }
+
+    function ping() external view returns (uint256) {
+        return val;
+    }
+}
+"#;
+    let contract = compile_inline(dir.path(), "src/InitAndRefund.for", src, "InitAndRefund");
+    let vm = FortitudeVm::new().unwrap();
+    let world = Arc::new(Mutex::new(WorldState::new()));
+    let mut init_data = vec![0u8; 4];
+    encode_value("uint256", "77", false, &mut init_data).unwrap();
+
+    // Deploy with creator_init = true (without running init inside deploy).
+    let (addr, _, _) = vm
+        .deploy_contract_with_creator_init(
+            world.clone(),
+            [0x11u8; 32],
+            [0x09u8; 32],
+            contract.component_wasm.clone(),
+            None,
+            true,
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+
+    // Non-creator cannot call init, and creator cannot call non-init while pending_creator_init is true.
+    let stranger_res = vm
+        .execute_call(
+            world.clone(),
+            CallFrame {
+                contract_address: addr.0,
+                caller_tag: [0x22u8; 32],
+                disclosed_value: None,
+                attached_value_commitment: [0u8; 32],
+                is_static: false,
+                depth: 0,
+            },
+            init_data.clone(),
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+    assert!(!matches!(stranger_res, ExecOutcome::Success { .. }), "stranger must not run creator_init");
+    let creator_non_init_res = vm
+        .execute_call(
+            world.clone(),
+            CallFrame {
+                contract_address: addr.0,
+                caller_tag: [0x11u8; 32],
+                disclosed_value: None,
+                attached_value_commitment: [0u8; 32],
+                is_static: true,
+                depth: 0,
+            },
+            fip4_selector("ping()").to_vec(),
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+    assert!(!matches!(creator_non_init_res, ExecOutcome::Success { .. }), "non-init must revert while pending_creator_init");
+
+    // Creator succeeds, clearing pending_creator_init, after which anyone can call ping().
+    let creator_res = vm
+        .execute_call(
+            world.clone(),
+            CallFrame {
+                contract_address: addr.0,
+                caller_tag: [0x11u8; 32],
+                disclosed_value: None,
+                attached_value_commitment: [0u8; 32],
+                is_static: false,
+                depth: 0,
+            },
+            init_data,
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(creator_res, ExecOutcome::Success { .. }));
+    let ping_res = vm
+        .execute_call(
+            world.clone(),
+            CallFrame {
+                contract_address: addr.0,
+                caller_tag: [0x22u8; 32],
+                disclosed_value: None,
+                attached_value_commitment: [0u8; 32],
+                is_static: true,
+                depth: 0,
+            },
+            fip4_selector("ping()").to_vec(),
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+    match ping_res {
+        ExecOutcome::Success { output, .. } => {
+            assert_eq!(decode_returns(&["uint256".into()], &output).unwrap(), vec!["77"]);
+        }
+        other => panic!("ping after init failed: {other:?}"),
+    }
+
+    // EIP-3529 slot-clear refund check.
+    let refund_res = vm
+        .execute_call(
+            world.clone(),
+            CallFrame {
+                contract_address: addr.0,
+                caller_tag: [0x11u8; 32],
+                disclosed_value: None,
+                attached_value_commitment: [0u8; 32],
+                is_static: false,
+                depth: 0,
+            },
+            fip4_selector("setAndClear()").to_vec(),
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(refund_res, ExecOutcome::Success { .. }));
+
+    // Anvil invalid hex returns HTTP 400.
+    let bad_hex_resp = client
+        .post(format!("{base}/deploy"))
+        .json(&json!({ "wasm_hex": "0xZZZZ" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_hex_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // Anvil /storage/{addr}/{slot} uses value_hex, height, state_root.
+    let slot_json: Value = client
+        .get(format!("{base}/storage/{}/0x{}", FortAddress([0x33u8; 32]).to_bech32m(), hex::encode([0u8; 32])))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(slot_json.get("value_hex").is_some());
+    assert!(slot_json.get("height").is_some());
+    assert!(slot_json.get("state_root").is_some());
+    server.abort();
+
+    // 5. FOUNDRY-008: Layout normalization never emits `"null"` slot, custom src/test discovery works.
+    let normalized = normalize_layout_for_fortscan(&json!({
+        "storage": [
+            {"name": "owner", "ty": "address", "slot": "0"},
+            {"name": "imm", "ty": "uint256"}
+        ]
+    }));
+    let norm_fields = normalized["fields"].as_array().unwrap();
+    assert_eq!(norm_fields[0]["slot"], "0");
+    assert!(norm_fields[1].get("slot").is_none());
+
+    let custom_proj = tempfile::tempdir().unwrap();
+    fs::create_dir_all(custom_proj.path().join("contracts")).unwrap();
+    fs::create_dir_all(custom_proj.path().join("spec")).unwrap();
+    fs::write(
+        custom_proj.path().join("contracts/Boxed.for"),
+        "pragma forlica ^0.8.4;\ncontract Boxed { uint256 public x; function set(uint256 v) external { x = v; } }\n",
+    )
+    .unwrap();
+    fs::write(
+        custom_proj.path().join("spec/Boxed.t.for"),
+        r#"pragma forlica ^0.8.4;
+interface IVm {
+    function deployArtifact(string memory artifactName, bytes memory initCalldata) external returns (tag32);
+}
+interface IBoxed {
+    function set(uint256 v) external;
+    function x() external view returns (uint256);
+}
+contract BoxedTest {
+    IVm internal vm;
+    IBoxed b;
+    constructor() {
+        vm = IVm(tag32(0x0b5579d431c734a07adc70517876916bdfdf36ed1b1fd48c09514f4e41dc24a8));
+    }
+    function setUp() external {
+        tag32 addr = vm.deployArtifact("Boxed", "");
+        b = IBoxed(addr);
+    }
+    function test_set() external { b.set(42); require(b.x() == 42, "bad"); }
+}
+"#,
+    )
+    .unwrap();
+    let custom_summary = run_forlica_tests(FortTestConfig {
+        project_root: custom_proj.path().to_path_buf(),
+        src_dir: PathBuf::from("contracts"),
+        test_dir: PathBuf::from("spec"),
+        fuzz_runs: 4,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(custom_summary.failed, 0, "custom src/test failures: {:?}", custom_summary.results);
+    assert_eq!(custom_summary.passed, 1);
 }

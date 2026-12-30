@@ -24,6 +24,7 @@ eyre.workspace = true
 globset = "0.4"
 hex = "0.4"
 ml-dsa.workspace = true
+ml-kem = { version = "0.3.8", features = ["zeroize"] }
 p3-air = "=0.9.0-rc.2"
 p3-challenger = "=0.9.0-rc.2"
 p3-commit = "=0.9.0-rc.2"

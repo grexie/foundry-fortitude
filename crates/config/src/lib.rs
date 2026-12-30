@@ -44,8 +44,8 @@ pub use utils::*;
 
 mod endpoints;
 pub use endpoints::{
-    ResolvedRpcEndpoint, ResolvedRpcEndpoints, RpcEndpoint, RpcEndpointUrl, RpcEndpoints,
-    builtin_rpc_url,
+    FORTITUDE_MAINNET_RPC_URL, ResolvedRpcEndpoint, ResolvedRpcEndpoints, RpcEndpoint,
+    RpcEndpointUrl, RpcEndpoints, builtin_rpc_url,
 };
 
 mod etherscan;
@@ -2740,6 +2740,10 @@ impl BasicConfig {
             document.insert("rpc_endpoints".to_string(), toml::Value::Table(endpoints));
         } else if self.network.as_deref() == Some("fortitude") {
             let mut endpoints = toml::value::Table::new();
+            endpoints.insert(
+                "mainnet".to_string(),
+                toml::Value::String(crate::endpoints::FORTITUDE_MAINNET_RPC_URL.to_string()),
+            );
             endpoints.insert(
                 "maranaia".to_string(),
                 toml::Value::String(crate::endpoints::FORTITUDE_MARANAIA_RPC_URL.to_string()),

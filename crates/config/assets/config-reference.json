@@ -3801,10 +3801,12 @@
         "base",
         "optimism",
         "tempo",
-        "monad"
+        "monad",
+        "fortitude"
       ],
       "valueFeatures": {
         "base": "base",
+        "fortitude": "fortitude",
         "monad": "monad",
         "optimism": "optimism"
       },
