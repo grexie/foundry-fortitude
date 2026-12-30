@@ -212,6 +212,8 @@ pub enum FortCheatcode {
     CurrentEpoch,
     Warp { timestamp_ms: u64 },
     Roll { block_height: u64 },
+    ProcessDeferred,
+    PendingDeferredCount,
     ExpectShieldedDeposit { amount: u128 },
     AttachShieldedValue { amount: u128 },
     SponsorGas { sponsor: [u8; 32] },
@@ -355,6 +357,12 @@ pub fn decode_cheatcode(payload: &[u8]) -> Result<FortCheatcode> {
     }
     if sel == fip4_selector("roll(uint256)") {
         return Ok(FortCheatcode::Roll { block_height: read_u128_from_u256_le(args, 0)? as u64 });
+    }
+    if sel == fip4_selector("processDeferred()") {
+        return Ok(FortCheatcode::ProcessDeferred);
+    }
+    if sel == fip4_selector("pendingDeferredCount()") {
+        return Ok(FortCheatcode::PendingDeferredCount);
     }
     if sel == fip4_selector("expectShieldedDeposit(uint256)") {
         return Ok(FortCheatcode::ExpectShieldedDeposit {

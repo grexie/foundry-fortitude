@@ -2533,3 +2533,238 @@ contract V087HostProbe {
         other => panic!("tryStaticTstore unexpected: {other:?}"),
     }
 }
+
+/// Verifies Protocol V15 (`FIP-117`) Native Deferred Execution inside `foundry-fortitude`:
+/// - Compiling `defer(...)` with `forc` and running inside `FortitudeVm`
+/// - Wallet upfront OOG revert when outer fuel < `25_000 + gas_limit`
+/// - By-value capture semantics across `vm.warp(...)`
+/// - Strict rejection of unauthorized direct calls to generated `body_opcode` / `guard_opcode`
+/// - Custody-funded autonomous recurrence across multiple `vm.warp(...)` ticks and guard-false halt
+#[tokio::test]
+async fn fip117_deferred_execution_warp_and_authorization_parity() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = r#"
+pragma forlica ^0.8.0;
+
+contract DeferredKeeper {
+    bool public paused;
+    uint64 public runs;
+    uint256 public lastAmount;
+
+    function setPaused(bool p) external {
+        this.paused = p;
+    }
+
+    function scheduleOnce(uint64 delayMs, uint256 amt) external {
+        uint256 captured = amt;
+        defer(block.timestamp + delayMs, 300000) if (!this.paused) {
+            this.runs += 1;
+            this.lastAmount = captured;
+        }
+        captured = 777777;
+    }
+
+    function startRecurring(uint64 intervalMs) external {
+        _next(intervalMs);
+    }
+
+    function _next(uint64 intervalMs) internal {
+        defer(block.timestamp + intervalMs, 300000) if (!this.paused) {
+            this.runs += 1;
+            _next(intervalMs);
+        }
+    }
+}
+"#;
+    let compiled = compile_inline(dir.path(), "src/DeferredKeeper.for", src, "DeferredKeeper");
+    let vm = FortitudeVm::new().unwrap();
+    let world = Arc::new(Mutex::new(WorldState::new()));
+    let (addr, _, _) = vm
+        .deploy_contract(
+            world.clone(),
+            [0x11u8; 32],
+            [0u8; 32],
+            compiled.component_wasm,
+            None,
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+    // Fund contract FIP-115 free custody so nested recurring defers self-fund cleanly.
+    world.lock().unwrap().credit_custody(addr.0, 10_000_000_000_000u128).unwrap();
+
+    // 1. Upfront OOG revert: scheduling 300k deferred gas with only 150k outer fuel MUST revert OOF!
+    let sig_sched = ParsedSignature::parse("scheduleOnce(uint64,uint256)").unwrap();
+    let sched_payload = encode_call(&sig_sched, &["5000".into(), "4242".into()]).unwrap();
+    let oog = vm
+        .execute_call(
+            world.clone(),
+            CallFrame {
+                contract_address: addr.0,
+                caller_tag: [0x22u8; 32],
+                disclosed_value: None,
+                attached_value_commitment: [0u8; 32],
+                is_static: false,
+                depth: 0,
+            },
+            sched_payload.clone(),
+            150_000,
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(oog, ExecOutcome::Reverted { ref reason, .. } if reason.contains("out of fuel")),
+        "expected out of fuel revert, got: {oog:?}"
+    );
+    assert_eq!(world.lock().unwrap().deferred_executions.len(), 0);
+
+    // 2. Schedule cleanly with 1M fuel -> 1 entry queued!
+    let ok = vm
+        .execute_call(
+            world.clone(),
+            CallFrame {
+                contract_address: addr.0,
+                caller_tag: [0x22u8; 32],
+                disclosed_value: None,
+                attached_value_commitment: [0u8; 32],
+                is_static: false,
+                depth: 0,
+            },
+            sched_payload,
+            1_000_000,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(ok, ExecOutcome::Success { .. }), "scheduleOnce failed: {ok:?}");
+    let entry = {
+        let w = world.lock().unwrap();
+        assert_eq!(w.deferred_executions.len(), 1);
+        w.deferred_executions.values().next().unwrap().clone()
+    };
+
+    // 3. Direct external call to generated body_opcode MUST revert unauthorized!
+    let mut atk_payload = entry.body_opcode.to_be_bytes().to_vec();
+    atk_payload.extend_from_slice(&entry.parameters);
+    let atk = vm
+        .execute_call(
+            world.clone(),
+            CallFrame {
+                contract_address: addr.0,
+                caller_tag: [0x99u8; 32],
+                disclosed_value: None,
+                attached_value_commitment: [0u8; 32],
+                is_static: false,
+                depth: 0,
+            },
+            atk_payload,
+            500_000,
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(atk, ExecOutcome::Reverted { ref reason, .. } if reason.contains("unauthorized deferred opcode invocation")),
+        "external call to generated body_opcode MUST revert unauthorized, got: {atk:?}"
+    );
+
+    // 4. Advance timestamp via `process_due_deferred` -> executes guard + body with captured value 4242!
+    let now_ts = world.lock().unwrap().cheatcodes.block_timestamp_ms;
+    world.lock().unwrap().cheatcodes.block_timestamp_ms = now_ts + 5_000;
+    let processed = vm.process_due_deferred(world.clone()).await.unwrap();
+    assert_eq!(processed, 1);
+    assert_eq!(world.lock().unwrap().deferred_executions.len(), 0);
+
+    let amt_res = vm
+        .execute_call(
+            world.clone(),
+            CallFrame {
+                contract_address: addr.0,
+                caller_tag: [0x22u8; 32],
+                disclosed_value: None,
+                attached_value_commitment: [0u8; 32],
+                is_static: true,
+                depth: 0,
+            },
+            fip4_selector("lastAmount()").to_vec(),
+            200_000,
+        )
+        .await
+        .unwrap();
+    match amt_res {
+        ExecOutcome::Success { output, .. } => {
+            assert_eq!(decode_returns(&["uint256".into()], &output).unwrap(), vec!["4242"]);
+        }
+        other => panic!("lastAmount failed: {other:?}"),
+    }
+
+    // 5. Self-funding recurrence across 2 slots, then pause -> guard halts cleanly!
+    let sig_rec = ParsedSignature::parse("startRecurring(uint64)").unwrap();
+    let rec_payload = encode_call(&sig_rec, &["2000".into()]).unwrap();
+    let rec_ok = vm
+        .execute_call(
+            world.clone(),
+            CallFrame {
+                contract_address: addr.0,
+                caller_tag: [0x22u8; 32],
+                disclosed_value: None,
+                attached_value_commitment: [0u8; 32],
+                is_static: false,
+                depth: 0,
+            },
+            rec_payload,
+            1_000_000,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(rec_ok, ExecOutcome::Success { .. }));
+
+    for _ in 0..2 {
+        world.lock().unwrap().cheatcodes.block_timestamp_ms += 2_000;
+        assert_eq!(vm.process_due_deferred(world.clone()).await.unwrap(), 1);
+    }
+
+    // Pause -> next due tick discards without executing body!
+    let sig_pause = ParsedSignature::parse("setPaused(bool)").unwrap();
+    let pause_payload = encode_call(&sig_pause, &["true".into()]).unwrap();
+    let _ = vm
+        .execute_call(
+            world.clone(),
+            CallFrame {
+                contract_address: addr.0,
+                caller_tag: [0x22u8; 32],
+                disclosed_value: None,
+                attached_value_commitment: [0u8; 32],
+                is_static: false,
+                depth: 0,
+            },
+            pause_payload,
+            200_000,
+        )
+        .await
+        .unwrap();
+    world.lock().unwrap().cheatcodes.block_timestamp_ms += 2_000;
+    assert_eq!(vm.process_due_deferred(world.clone()).await.unwrap(), 1);
+    assert_eq!(world.lock().unwrap().deferred_executions.len(), 0);
+
+    let runs_res = vm
+        .execute_call(
+            world.clone(),
+            CallFrame {
+                contract_address: addr.0,
+                caller_tag: [0x22u8; 32],
+                disclosed_value: None,
+                attached_value_commitment: [0u8; 32],
+                is_static: true,
+                depth: 0,
+            },
+            fip4_selector("runs()").to_vec(),
+            200_000,
+        )
+        .await
+        .unwrap();
+    match runs_res {
+        ExecOutcome::Success { output, .. } => {
+            assert_eq!(decode_returns(&["uint64".into()], &output).unwrap(), vec!["3"]);
+        }
+        other => panic!("runs() failed: {other:?}"),
+    }
+}

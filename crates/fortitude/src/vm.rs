@@ -69,6 +69,52 @@ const MAX_CLONES_PER_TX: usize = 64;
 const MAX_EVENTS_PER_TX: usize = 64;
 const MAX_EVENT_BYTES_PER_TX: usize = 4_096;
 
+// FIP-117: Protocol V15 Native Deferred Execution consensus constants.
+const DEFERRED_SLOT_MS: u64 = 1_000;
+const MAX_DEFERRED_PER_SLOT: usize = 32;
+const MAX_DEFERRED_GAS_PER_SLOT: u64 = 16_000_000;
+const MAX_DEFERRED_PER_BLOCK: usize = 64;
+const MAX_DEFERRED_GAS_PER_BLOCK: u64 = 32_000_000;
+const MAX_DEFERRED_GLOBAL: usize = 65_536;
+const MAX_DEFERRED_PER_CONTRACT: usize = 256;
+const MAX_DEFERRED_HORIZON_SLOTS: u64 = 31_536_000;
+const MAX_DEFERRED_PARAMS_BYTES: usize = 4_096;
+const MIN_DEFERRED_GAS_LIMIT: u64 = 50_000;
+const DEFAULT_DEFERRED_GAS_LIMIT: u64 = 500_000;
+const MAX_DEFERRED_GAS_LIMIT: u64 = 8_000_000;
+const DEFERRED_SCHEDULE_OVERHEAD_FUEL: u64 = 25_000;
+const DEFERRED_FEE_PER_FUEL: u128 = 1_000_000;
+const MAX_DEFERRED_INLINE_DEPTH: u8 = 4;
+const FUEL_DEFERRED_IN_CONTEXT: u64 = 200;
+const FUEL_DEFERRED_ENTER_OPCODE: u64 = 1_000;
+const FUEL_DEFERRED_INLINE_DISPATCH: u64 = 5_000;
+
+/// Consensus-committed FIP-117 deferred execution entry stored in [`WorldState`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeferredExecution {
+    pub defer_id: [u8; 32],
+    pub target_slot: u64,
+    pub seq: u64,
+    pub scheduled_timestamp_ms: u64,
+    pub effective_contract: [u8; 32],
+    pub guard_opcode: Option<u32>,
+    pub body_opcode: u32,
+    pub parameters: Vec<u8>,
+    pub gas_limit: u64,
+    pub prepaid_fort: u128,
+    pub scheduled_height: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct DeferredFrameCtx {
+    in_deferred_context: bool,
+    deferred_phase_funding: bool,
+    deferred_authorized_opcode: Option<u32>,
+    deferred_opcode_entered: bool,
+    deferred_inline_depth: u8,
+    in_cloned_init: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ComponentType, Lift, Lower)]
 #[component(enum)]
 #[repr(u8)]
@@ -283,6 +329,12 @@ pub struct WorldState {
     pub chain_id: u64,
     /// Monotonic deployment nonce for deterministic `vm.deployArtifact` salts.
     pub deploy_nonce: u64,
+    /// Pending FIP-117 deferred executions keyed by `(target_slot, seq)`.
+    pub deferred_executions: BTreeMap<(u64, u64), DeferredExecution>,
+    /// Monotonic global FIP-117 deferred sequence counter.
+    pub deferred_next_seq: u64,
+    /// Total prepaid FORT currently held in FIP-117 deferred escrow.
+    pub deferred_escrow_total: u128,
 }
 
 impl WorldState {
@@ -365,6 +417,23 @@ impl WorldState {
             h.update(b"N");
             h.update(nf);
         }
+        if !self.deferred_executions.is_empty()
+            || self.deferred_next_seq > 0
+            || self.deferred_escrow_total > 0
+        {
+            h.update(b"D");
+            h.update(self.deferred_next_seq.to_le_bytes());
+            h.update(self.deferred_escrow_total.to_le_bytes());
+            for ((slot, seq), e) in &self.deferred_executions {
+                h.update(slot.to_le_bytes());
+                h.update(seq.to_le_bytes());
+                h.update(e.defer_id);
+                h.update(e.effective_contract);
+                h.update(e.body_opcode.to_le_bytes());
+                h.update(e.gas_limit.to_le_bytes());
+                h.update(e.prepaid_fort.to_le_bytes());
+            }
+        }
         h.finalize().into()
     }
 }
@@ -440,6 +509,7 @@ struct StoreData {
     is_init_frame: bool,
     has_mode_b_deposit: bool,
     attachment: Arc<Mutex<AttachmentConsumption>>,
+    deferred: DeferredFrameCtx,
     out_of_fuel: bool,
     slot_journal: Arc<Mutex<SlotJournal>>,
     pq_fuel: PqFuelSchedule,
@@ -818,6 +888,7 @@ impl FortitudeVm {
                     fuel_limit,
                     journal,
                     attachment,
+                    DeferredFrameCtx::default(),
                 )
                 .await?;
             Some(res.outcome)
@@ -850,9 +921,191 @@ impl FortitudeVm {
                 fuel_limit,
                 journal,
                 attachment,
+                DeferredFrameCtx::default(),
             )
             .await?;
         Ok(res.outcome)
+    }
+
+    /// Executes up to one block's bounded batch (`MAX_DEFERRED_PER_BLOCK` / `MAX_DEFERRED_GAS_PER_BLOCK`)
+    /// of due FIP-117 deferred executions (`target_slot <= block_timestamp_ms / 1_000`) in strict
+    /// deterministic `(target_slot, seq)` order.
+    pub async fn process_due_deferred(&self, world: Arc<Mutex<WorldState>>) -> Result<usize> {
+        // Save and temporarily clear interactive test cheatcodes (pranks, expectRevert, attached value)
+        // so Phase 0 deferred executions never accidentally inherit ambient test pranks (FIP-117-09).
+        let saved_cheatcodes = {
+            let mut w = world.lock().unwrap();
+            let saved = (
+                w.cheatcodes.expect_revert.take(),
+                w.cheatcodes.active_prank_wallet_seed.take(),
+                w.cheatcodes.next_prank_wallet_seed.take(),
+                w.cheatcodes.active_prank_tag.take(),
+                w.cheatcodes.active_prank_tag_target.take(),
+                w.cheatcodes.next_prank_tag.take(),
+                w.cheatcodes.next_attached_value.take(),
+                w.cheatcodes.active_gas_sponsor.take(),
+            );
+            saved
+        };
+        let result = self.process_due_deferred_inner(world.clone()).await;
+        {
+            let mut w = world.lock().unwrap();
+            w.cheatcodes.expect_revert = saved_cheatcodes.0;
+            w.cheatcodes.active_prank_wallet_seed = saved_cheatcodes.1;
+            w.cheatcodes.next_prank_wallet_seed = saved_cheatcodes.2;
+            w.cheatcodes.active_prank_tag = saved_cheatcodes.3;
+            w.cheatcodes.active_prank_tag_target = saved_cheatcodes.4;
+            w.cheatcodes.next_prank_tag = saved_cheatcodes.5;
+            w.cheatcodes.next_attached_value = saved_cheatcodes.6;
+            w.cheatcodes.active_gas_sponsor = saved_cheatcodes.7;
+        }
+        result
+    }
+
+    async fn process_due_deferred_inner(&self, world: Arc<Mutex<WorldState>>) -> Result<usize> {
+        let due_slot = world.lock().unwrap().cheatcodes.block_timestamp_ms / DEFERRED_SLOT_MS;
+        let due_entries: Vec<DeferredExecution> = {
+            let w = world.lock().unwrap();
+            let mut out = Vec::new();
+            let mut gas_acc = 0u64;
+            for (&(slot, _seq), entry) in w.deferred_executions.iter() {
+                if slot > due_slot {
+                    break;
+                }
+                if out.len() >= MAX_DEFERRED_PER_BLOCK {
+                    break;
+                }
+                if !out.is_empty()
+                    && gas_acc.saturating_add(entry.gas_limit) > MAX_DEFERRED_GAS_PER_BLOCK
+                {
+                    break;
+                }
+                gas_acc = gas_acc.saturating_add(entry.gas_limit);
+                out.push(entry.clone());
+            }
+            out
+        };
+
+        let processed = due_entries.len();
+        for entry in due_entries {
+            // Exact-once consumption before execution (even on guard=false, revert, trap, or OOF).
+            {
+                let mut w = world.lock().unwrap();
+                w.deferred_executions.remove(&(entry.target_slot, entry.seq));
+                w.deferred_escrow_total = w
+                    .deferred_escrow_total
+                    .saturating_sub(entry.prepaid_fort);
+            }
+
+            let mut remaining_fuel = entry.gas_limit;
+            let mut total_fuel = 0u64;
+            let mut run_body = true;
+
+            if let Some(g_op) = entry.guard_opcode {
+                let mut g_payload = Vec::with_capacity(4 + entry.parameters.len());
+                g_payload.extend_from_slice(&g_op.to_be_bytes());
+                g_payload.extend_from_slice(&entry.parameters);
+                let snap = world.lock().unwrap().clone();
+                let g_frame = CallFrame {
+                    contract_address: entry.effective_contract,
+                    caller_tag: entry.effective_contract,
+                    disclosed_value: None,
+                    attached_value_commitment: [0u8; 32],
+                    is_static: true,
+                    depth: 0,
+                };
+                let g_res = Box::pin(self.execute_frame_internal(
+                    world.clone(),
+                    g_frame,
+                    entry.effective_contract,
+                    false,
+                    false,
+                    g_payload,
+                    remaining_fuel,
+                    Arc::new(Mutex::new(SlotJournal::with_root(entry.effective_contract))),
+                    Arc::new(Mutex::new(AttachmentConsumption::default())),
+                    DeferredFrameCtx {
+                        in_deferred_context: true,
+                        deferred_phase_funding: true,
+                        deferred_authorized_opcode: Some(g_op),
+                        deferred_opcode_entered: false,
+                        deferred_inline_depth: 0,
+                        in_cloned_init: false,
+                    },
+                ))
+                .await?;
+                // Guard is strictly read-only; restore snapshot unconditionally.
+                restore_world_preserving_consumed_cheatcodes(&world, snap);
+                let g_ret_copy = host_copy_fuel(match &g_res.outcome {
+                    ExecOutcome::Success { output, .. } => output.len(),
+                    ExecOutcome::Reverted { reason, .. } => reason.len(),
+                });
+                let g_fuel = match &g_res.outcome {
+                    ExecOutcome::Success { fuel_used, .. }
+                    | ExecOutcome::Reverted { fuel_used, .. } => *fuel_used,
+                }
+                .saturating_add(g_ret_copy);
+                let g_copy_oof = g_fuel > remaining_fuel;
+                total_fuel = total_fuel.saturating_add(g_fuel).min(entry.gas_limit);
+                remaining_fuel = remaining_fuel.saturating_sub(g_fuel);
+                run_body = !g_res.out_of_fuel
+                    && !g_copy_oof
+                    && matches!(g_res.outcome, ExecOutcome::Success { ref output, .. } if output.as_slice() == [1u8]);
+            }
+
+            if run_body && remaining_fuel > 0 {
+                let mut b_payload = Vec::with_capacity(4 + entry.parameters.len());
+                b_payload.extend_from_slice(&entry.body_opcode.to_be_bytes());
+                b_payload.extend_from_slice(&entry.parameters);
+                let b_frame = CallFrame {
+                    contract_address: entry.effective_contract,
+                    caller_tag: entry.effective_contract,
+                    disclosed_value: None,
+                    attached_value_commitment: [0u8; 32],
+                    is_static: false,
+                    depth: 0,
+                };
+                let b_res = Box::pin(self.execute_frame_internal(
+                    world.clone(),
+                    b_frame,
+                    entry.effective_contract,
+                    false,
+                    false,
+                    b_payload,
+                    remaining_fuel,
+                    Arc::new(Mutex::new(SlotJournal::with_root(entry.effective_contract))),
+                    Arc::new(Mutex::new(AttachmentConsumption::default())),
+                    DeferredFrameCtx {
+                        in_deferred_context: true,
+                        deferred_phase_funding: true,
+                        deferred_authorized_opcode: Some(entry.body_opcode),
+                        deferred_opcode_entered: false,
+                        deferred_inline_depth: 0,
+                        in_cloned_init: false,
+                    },
+                ))
+                .await?;
+                let b_fuel = match &b_res.outcome {
+                    ExecOutcome::Success { fuel_used, .. }
+                    | ExecOutcome::Reverted { fuel_used, .. } => *fuel_used,
+                };
+                total_fuel = total_fuel.saturating_add(b_fuel);
+            }
+
+            // Credit unused prepaid FORT to effective contract's FIP-115 free custody balance.
+            let fuel_used = total_fuel.min(entry.gas_limit);
+            let used_fort = (fuel_used as u128)
+                .saturating_mul(DEFERRED_FEE_PER_FUEL)
+                .min(entry.prepaid_fort);
+            let unused_fort = entry.prepaid_fort.saturating_sub(used_fort);
+            if unused_fort > 0 {
+                let mut w = world.lock().unwrap();
+                if w.accounts.contains_key(&entry.effective_contract) {
+                    let _ = w.credit_custody(entry.effective_contract, unused_fort);
+                }
+            }
+        }
+        Ok(processed)
     }
 
     /// Executes a call frame with explicit `has_mode_b_deposit` flag for FIP-115 Mode B tests.
@@ -877,6 +1130,7 @@ impl FortitudeVm {
                 fuel_limit,
                 journal,
                 attachment,
+                DeferredFrameCtx::default(),
             )
             .await?;
         Ok(res.outcome)
@@ -894,6 +1148,7 @@ impl FortitudeVm {
         fuel_limit: u64,
         slot_journal: Arc<Mutex<SlotJournal>>,
         attachment: Arc<Mutex<AttachmentConsumption>>,
+        deferred: DeferredFrameCtx,
     ) -> Result<InternalExecResult> {
         if frame.depth > MAX_CALL_DEPTH {
             return Ok(InternalExecResult {
@@ -952,6 +1207,7 @@ impl FortitudeVm {
                 is_init_frame,
                 has_mode_b_deposit,
                 attachment: attachment.clone(),
+                deferred,
                 out_of_fuel: false,
                 slot_journal: slot_journal.clone(),
                 pq_fuel: PqFuelSchedule::default(),
@@ -991,18 +1247,25 @@ impl FortitudeVm {
         match call_res {
             Ok((Ok(output),)) => {
                 if output.len() > MAX_RETURN_DATA_BYTES {
+                    let copy_fuel = host_copy_fuel(output.len());
+                    let total_used = fuel_used.saturating_add(copy_fuel).min(fuel_limit);
+                    let copy_oof = fuel_used.saturating_add(copy_fuel) > fuel_limit;
                     restore_world_preserving_consumed_cheatcodes(&world, snapshot);
                     *slot_journal.lock().unwrap() = journal_snapshot;
                     *attachment.lock().unwrap() = attachment_snapshot;
                     return Ok(InternalExecResult {
                         outcome: ExecOutcome::Reverted {
-                            reason: format!(
-                                "return data {} exceeds limit {MAX_RETURN_DATA_BYTES}",
-                                output.len()
-                            ),
-                            fuel_used,
+                            reason: if copy_oof {
+                                "out of fuel".to_string()
+                            } else {
+                                format!(
+                                    "return data {} exceeds limit {MAX_RETURN_DATA_BYTES}",
+                                    output.len()
+                                )
+                            },
+                            fuel_used: total_used,
                         },
-                        out_of_fuel: false,
+                        out_of_fuel: copy_oof,
                         accepted_attached_value: false,
                         custody_note_consumed: false,
                     });
@@ -1127,14 +1390,19 @@ impl FortitudeVm {
                 Ok(vec![u8::from(spent)])
             }
             FortCheatcode::AdvanceEpoch { delta } => {
-                let mut w = world.lock().unwrap();
-                w.cheatcodes.epoch = w.cheatcodes.epoch.saturating_add(delta);
-                let blocks = delta.saturating_mul(BLOCKS_PER_EPOCH);
-                w.cheatcodes.block_height = w.cheatcodes.block_height.saturating_add(blocks);
-                w.cheatcodes.block_timestamp_ms = w
-                    .cheatcodes
-                    .block_timestamp_ms
-                    .saturating_add(blocks.saturating_mul(MS_PER_BLOCK));
+                {
+                    let mut w = world.lock().unwrap();
+                    w.cheatcodes.epoch = w.cheatcodes.epoch.saturating_add(delta);
+                    let blocks = delta.saturating_mul(BLOCKS_PER_EPOCH);
+                    w.cheatcodes.block_height = w.cheatcodes.block_height.saturating_add(blocks);
+                    w.cheatcodes.block_timestamp_ms = w
+                        .cheatcodes
+                        .block_timestamp_ms
+                        .saturating_add(blocks.saturating_mul(MS_PER_BLOCK));
+                }
+                Box::pin(self.process_due_deferred(world))
+                    .await
+                    .map_err(|e| e.to_string())?;
                 Ok(Vec::new())
             }
             FortCheatcode::CurrentEpoch => {
@@ -1143,11 +1411,24 @@ impl FortitudeVm {
             }
             FortCheatcode::Warp { timestamp_ms } => {
                 world.lock().unwrap().cheatcodes.block_timestamp_ms = timestamp_ms;
+                Box::pin(self.process_due_deferred(world))
+                    .await
+                    .map_err(|e| e.to_string())?;
                 Ok(Vec::new())
             }
             FortCheatcode::Roll { block_height } => {
                 world.lock().unwrap().cheatcodes.block_height = block_height;
                 Ok(Vec::new())
+            }
+            FortCheatcode::ProcessDeferred => {
+                let count = Box::pin(self.process_due_deferred(world))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok((count as u64).to_le_bytes().to_vec())
+            }
+            FortCheatcode::PendingDeferredCount => {
+                let count = world.lock().unwrap().deferred_executions.len() as u64;
+                Ok(count.to_le_bytes().to_vec())
             }
             FortCheatcode::ExpectShieldedDeposit { amount } => {
                 world.lock().unwrap().cheatcodes.expected_shielded_deposits.push(amount);
@@ -1854,6 +2135,12 @@ fn register_host_interfaces(linker: &mut Linker<StoreData>) -> wasmtime::Result<
                     if let Err(e) = ensure_not_static(&parent, "clone-contract") {
                         return Ok((apply_expect_revert(expected_revert, Err(e)),));
                     }
+                    if store.data().deferred.in_cloned_init {
+                        return Ok((apply_expect_revert(
+                            expected_revert,
+                            Err("clone-contract is forbidden inside cloned init frame".to_string()),
+                        ),));
+                    }
                     let Ok(src) = <[u8; 32]>::try_from(source_bytes.as_slice()) else {
                         return Ok((apply_expect_revert(
                             expected_revert,
@@ -1938,6 +2225,14 @@ fn register_host_interfaces(linker: &mut Linker<StoreData>) -> wasmtime::Result<
                         is_static: false,
                         depth: parent.depth + 1,
                     };
+                    let child_deferred = DeferredFrameCtx {
+                        in_deferred_context: false,
+                        deferred_phase_funding: false,
+                        deferred_authorized_opcode: None,
+                        deferred_opcode_entered: false,
+                        deferred_inline_depth: store.data().deferred.deferred_inline_depth,
+                        in_cloned_init: true,
+                    };
                     let res = vm
                         .execute_frame_internal(
                             world.clone(),
@@ -1949,6 +2244,7 @@ fn register_host_interfaces(linker: &mut Linker<StoreData>) -> wasmtime::Result<
                             remaining_fuel,
                             slot_journal.clone(),
                             Arc::new(Mutex::new(AttachmentConsumption::default())),
+                            child_deferred,
                         )
                         .await
                         .map_err(|e| wasmtime::Error::msg(e.to_string()))?;
@@ -1999,6 +2295,12 @@ fn register_host_interfaces(linker: &mut Linker<StoreData>) -> wasmtime::Result<
                     if let Err(e) = ensure_not_static(&parent, "init-cloned") {
                         return Ok((apply_expect_revert(expected_revert, Err(e)),));
                     }
+                    if store.data().deferred.in_cloned_init {
+                        return Ok((apply_expect_revert(
+                            expected_revert,
+                            Err("init-cloned is forbidden inside cloned init frame".to_string()),
+                        ),));
+                    }
                     if init_payload.len() < 4 || init_payload[..4] != INIT_SELECTOR {
                         return Ok((apply_expect_revert(
                             expected_revert,
@@ -2042,6 +2344,14 @@ fn register_host_interfaces(linker: &mut Linker<StoreData>) -> wasmtime::Result<
                         is_static: false,
                         depth: parent.depth + 1,
                     };
+                    let child_deferred = DeferredFrameCtx {
+                        in_deferred_context: false,
+                        deferred_phase_funding: false,
+                        deferred_authorized_opcode: None,
+                        deferred_opcode_entered: false,
+                        deferred_inline_depth: store.data().deferred.deferred_inline_depth,
+                        in_cloned_init: true,
+                    };
                     let res = vm
                         .execute_frame_internal(
                             world.clone(),
@@ -2053,6 +2363,7 @@ fn register_host_interfaces(linker: &mut Linker<StoreData>) -> wasmtime::Result<
                             remaining_fuel,
                             slot_journal,
                             Arc::new(Mutex::new(AttachmentConsumption::default())),
+                            child_deferred,
                         )
                         .await
                         .map_err(|e| wasmtime::Error::msg(e.to_string()))?;
@@ -3280,6 +3591,12 @@ fn register_host_interfaces(linker: &mut Linker<StoreData>) -> wasmtime::Result<
                     if let Err(e) = ensure_not_static(&parent, "forward-custody-note") {
                         return Ok((apply_expect_revert(expected_revert, Err(e)),));
                     }
+                    if store.data().deferred.in_cloned_init {
+                        return Ok((apply_expect_revert(
+                            expected_revert,
+                            Err("forward-custody-note is forbidden inside cloned init frame".to_string()),
+                        ),));
+                    }
                     if parent.depth >= MAX_CALL_DEPTH {
                         return Ok((apply_expect_revert(
                             expected_revert,
@@ -3357,6 +3674,14 @@ fn register_host_interfaces(linker: &mut Linker<StoreData>) -> wasmtime::Result<
                         depth: parent.depth + 1,
                     };
                     let remaining_fuel = store.get_fuel().unwrap_or(0);
+                    let child_deferred = DeferredFrameCtx {
+                        in_deferred_context: false,
+                        deferred_phase_funding: store.data().deferred.deferred_phase_funding,
+                        deferred_authorized_opcode: None,
+                        deferred_opcode_entered: false,
+                        deferred_inline_depth: store.data().deferred.deferred_inline_depth,
+                        in_cloned_init: false,
+                    };
                     let res = vm
                         .execute_frame_internal(
                             world.clone(),
@@ -3368,6 +3693,7 @@ fn register_host_interfaces(linker: &mut Linker<StoreData>) -> wasmtime::Result<
                             remaining_fuel,
                             slot_journal.clone(),
                             Arc::new(Mutex::new(AttachmentConsumption::default())),
+                            child_deferred,
                         )
                         .await
                         .map_err(|e| wasmtime::Error::msg(e.to_string()))?;
@@ -3411,7 +3737,343 @@ fn register_host_interfaces(linker: &mut Linker<StoreData>) -> wasmtime::Result<
         )?;
     }
 
+    // 7. solid:chain-ctx/deferred@0.1.0 (FIP-117 Protocol V15 Native Deferred Execution)
+    {
+        let mut inst = linker.instance("solid:chain-ctx/deferred@0.1.0")?;
+        inst.func_wrap(
+            "in-deferred-context",
+            |mut store, (): ()| -> wasmtime::Result<(bool,)> {
+                consume_host_fuel(&mut store, FUEL_DEFERRED_IN_CONTEXT)?;
+                Ok((store.data().deferred.in_deferred_context,))
+            },
+        )?;
+        inst.func_wrap(
+            "enter-deferred-opcode",
+            |mut store, (opcode,): (u32,)| -> wasmtime::Result<(bool,)> {
+                consume_host_fuel(&mut store, FUEL_DEFERRED_ENTER_OPCODE)?;
+                let d = &mut store.data_mut().deferred;
+                if d.in_deferred_context
+                    && !d.deferred_opcode_entered
+                    && d.deferred_authorized_opcode == Some(opcode)
+                {
+                    d.deferred_opcode_entered = true;
+                    Ok((true,))
+                } else {
+                    Ok((false,))
+                }
+            },
+        )?;
+        inst.func_wrap_async(
+            "deferred",
+            |store,
+             (timestamp, guard_opcode, body_opcode, parameters, gas_limit): (
+                u64,
+                Option<u32>,
+                u32,
+                Vec<u8>,
+                u64,
+            )| {
+                Box::new(exec_deferred_vm(
+                    store,
+                    timestamp,
+                    guard_opcode,
+                    body_opcode,
+                    parameters,
+                    gas_limit,
+                ))
+            },
+        )?;
+    }
+
     Ok(())
+}
+
+async fn exec_deferred_vm(
+    mut store: StoreContextMut<'_, StoreData>,
+    timestamp: u64,
+    guard_opcode: Option<u32>,
+    body_opcode: u32,
+    parameters: Vec<u8>,
+    gas_limit: u64,
+) -> wasmtime::Result<(std::result::Result<Vec<u8>, String>,)> {
+    consume_host_fuel(&mut store, 50u64.saturating_add(host_copy_fuel(parameters.len())))?;
+    let parent = store.data().frame.clone();
+    if parent.is_static {
+        return Err(wasmtime::Error::msg(
+            "read-only write violation: deferred forbidden in static/guard context",
+        ));
+    }
+    if parameters.len() > MAX_DEFERRED_PARAMS_BYTES {
+        return Ok((Err(format!(
+            "FIP-117: deferred parameters ({}) exceed limit ({MAX_DEFERRED_PARAMS_BYTES})",
+            parameters.len()
+        )),));
+    }
+    if store.data().deferred.in_cloned_init {
+        return Ok((Err(
+            "FIP-117: deferred scheduling forbidden inside cloned-init context".to_string(),
+        ),));
+    }
+    if body_opcode == 0 {
+        return Ok((Err("FIP-117: deferred body_opcode must be non-zero".to_string()),));
+    }
+    if guard_opcode == Some(0) {
+        return Ok((Err("FIP-117: deferred guard_opcode must be non-zero".to_string()),));
+    }
+    if guard_opcode == Some(body_opcode) {
+        return Ok((Err(
+            "FIP-117: deferred guard_opcode and body_opcode must be distinct".to_string(),
+        ),));
+    }
+
+    let vm = store.data().vm.clone();
+    let world = store.data().world.clone();
+    let slot_journal = store.data().slot_journal.clone();
+    let deferred_ctx = store.data().deferred;
+    let (now_ms, cur_height, chain_id) = {
+        let w = world.lock().unwrap();
+        (w.cheatcodes.block_timestamp_ms, w.cheatcodes.block_height, w.chain_id)
+    };
+
+    // Case 1: Inline execution (`timestamp <= block.timestamp`)
+    if timestamp <= now_ms {
+        consume_host_fuel(&mut store, FUEL_DEFERRED_INLINE_DISPATCH)?;
+        if deferred_ctx.deferred_inline_depth >= MAX_DEFERRED_INLINE_DEPTH {
+            return Ok((Err(format!(
+                "FIP-117: max inline defer depth ({MAX_DEFERRED_INLINE_DEPTH}) exceeded"
+            )),));
+        }
+        if parent.depth >= MAX_CALL_DEPTH {
+            return Ok((Err(format!(
+                "FIP-117: call depth limit ({MAX_CALL_DEPTH}) exceeded for inline defer"
+            )),));
+        }
+        let eff = parent.contract_address;
+        let mut remaining_fuel = store.get_fuel().unwrap_or(0);
+        let mut total_child_fuel = 0u64;
+
+        if let Some(g_op) = guard_opcode {
+            let mut g_payload = Vec::with_capacity(4 + parameters.len());
+            g_payload.extend_from_slice(&g_op.to_be_bytes());
+            g_payload.extend_from_slice(&parameters);
+            let snap = world.lock().unwrap().clone();
+            let g_frame = CallFrame {
+                contract_address: eff,
+                caller_tag: eff,
+                disclosed_value: None,
+                attached_value_commitment: [0u8; 32],
+                is_static: true,
+                depth: parent.depth + 1,
+            };
+            let guard_journal = Arc::new(Mutex::new(slot_journal.lock().unwrap().clone()));
+            let g_res = Box::pin(vm.execute_frame_internal(
+                world.clone(),
+                g_frame,
+                eff,
+                false,
+                false,
+                g_payload,
+                remaining_fuel,
+                guard_journal,
+                Arc::new(Mutex::new(AttachmentConsumption::default())),
+                DeferredFrameCtx {
+                    in_deferred_context: true,
+                    deferred_phase_funding: deferred_ctx.deferred_phase_funding,
+                    deferred_authorized_opcode: Some(g_op),
+                    deferred_opcode_entered: false,
+                    deferred_inline_depth: deferred_ctx.deferred_inline_depth + 1,
+                    in_cloned_init: false,
+                },
+            ))
+            .await
+            .map_err(|e| wasmtime::Error::msg(e.to_string()))?;
+            restore_world_preserving_consumed_cheatcodes(&world, snap);
+            let g_ret_copy = host_copy_fuel(match &g_res.outcome {
+                ExecOutcome::Success { output, .. } => output.len(),
+                ExecOutcome::Reverted { reason, .. } => reason.len(),
+            });
+            let g_fuel = match &g_res.outcome {
+                ExecOutcome::Success { fuel_used, .. }
+                | ExecOutcome::Reverted { fuel_used, .. } => *fuel_used,
+            }
+            .saturating_add(g_ret_copy);
+            let g_copy_oof = g_fuel > remaining_fuel;
+            total_child_fuel = total_child_fuel.saturating_add(g_fuel);
+            remaining_fuel = remaining_fuel.saturating_sub(g_fuel);
+            if g_res.out_of_fuel || g_copy_oof {
+                let rem = store.get_fuel().unwrap_or(0);
+                let _ = consume_host_fuel(&mut store, rem.saturating_add(1));
+                return Err(wasmtime::Error::from(Trap::OutOfFuel));
+            }
+            let guard_passed = matches!(g_res.outcome, ExecOutcome::Success { ref output, .. } if output.as_slice() == [1u8]);
+            if !guard_passed {
+                consume_host_fuel(&mut store, total_child_fuel)?;
+                return Ok((Ok(Vec::new()),));
+            }
+            if remaining_fuel == 0 {
+                let rem = store.get_fuel().unwrap_or(0);
+                let _ = consume_host_fuel(&mut store, rem.saturating_add(1));
+                return Err(wasmtime::Error::from(Trap::OutOfFuel));
+            }
+        }
+
+        let mut b_payload = Vec::with_capacity(4 + parameters.len());
+        b_payload.extend_from_slice(&body_opcode.to_be_bytes());
+        b_payload.extend_from_slice(&parameters);
+        let b_frame = CallFrame {
+            contract_address: eff,
+            caller_tag: eff,
+            disclosed_value: None,
+            attached_value_commitment: [0u8; 32],
+            is_static: false,
+            depth: parent.depth + 1,
+        };
+        let b_res = Box::pin(vm.execute_frame_internal(
+            world.clone(),
+            b_frame,
+            eff,
+            false,
+            false,
+            b_payload,
+            remaining_fuel,
+            slot_journal.clone(),
+            Arc::new(Mutex::new(AttachmentConsumption::default())),
+            DeferredFrameCtx {
+                in_deferred_context: true,
+                deferred_phase_funding: deferred_ctx.deferred_phase_funding,
+                deferred_authorized_opcode: Some(body_opcode),
+                deferred_opcode_entered: false,
+                deferred_inline_depth: deferred_ctx.deferred_inline_depth + 1,
+                in_cloned_init: false,
+            },
+        ))
+        .await
+        .map_err(|e| wasmtime::Error::msg(e.to_string()))?;
+        let b_ret_copy = host_copy_fuel(match &b_res.outcome {
+            ExecOutcome::Success { output, .. } => output.len(),
+            ExecOutcome::Reverted { reason, .. } => reason.len(),
+        });
+        let b_fuel = match &b_res.outcome {
+            ExecOutcome::Success { fuel_used, .. }
+            | ExecOutcome::Reverted { fuel_used, .. } => *fuel_used,
+        }
+        .saturating_add(b_ret_copy);
+        let b_copy_oof = b_fuel > remaining_fuel;
+        total_child_fuel = total_child_fuel.saturating_add(b_fuel);
+        if b_res.out_of_fuel || b_copy_oof {
+            let rem = store.get_fuel().unwrap_or(0);
+            let _ = consume_host_fuel(&mut store, rem.saturating_add(1));
+            return Err(wasmtime::Error::from(Trap::OutOfFuel));
+        }
+        return match b_res.outcome {
+            ExecOutcome::Success { .. } => {
+                consume_host_fuel(&mut store, total_child_fuel)?;
+                Ok((Ok(Vec::new()),))
+            }
+            ExecOutcome::Reverted { reason, .. } => {
+                consume_host_fuel(&mut store, total_child_fuel)?;
+                Ok((Err(truncate_error_reason(reason)),))
+            }
+        };
+    }
+
+    // Case 2: Future consensus-committed scheduling (`timestamp > block.timestamp`)
+    let eff_gas = if gas_limit == 0 {
+        DEFAULT_DEFERRED_GAS_LIMIT
+    } else {
+        gas_limit
+    };
+    if !(MIN_DEFERRED_GAS_LIMIT..=MAX_DEFERRED_GAS_LIMIT).contains(&eff_gas) {
+        return Ok((Err(format!(
+            "FIP-117: deferred gas_limit ({eff_gas}) outside [{MIN_DEFERRED_GAS_LIMIT}, {MAX_DEFERRED_GAS_LIMIT}]"
+        )),));
+    }
+
+    consume_host_fuel(&mut store, DEFERRED_SCHEDULE_OVERHEAD_FUEL)?;
+    if !deferred_ctx.deferred_phase_funding && store.get_fuel().unwrap_or(0) < eff_gas {
+        consume_host_fuel(&mut store, eff_gas)?;
+    }
+
+    let prepaid_fort = (eff_gas as u128).saturating_mul(DEFERRED_FEE_PER_FUEL);
+    let current_slot = now_ms / DEFERRED_SLOT_MS;
+    let target_slot = timestamp.div_ceil(DEFERRED_SLOT_MS).max(current_slot + 1);
+    if target_slot > current_slot.saturating_add(MAX_DEFERRED_HORIZON_SLOTS) {
+        return Ok((Err(format!(
+            "FIP-117: target_slot ({target_slot}) exceeds max scheduling horizon"
+        )),));
+    }
+
+    let eff = parent.contract_address;
+    let defer_id = {
+        let mut w = world.lock().unwrap();
+        if w.deferred_executions.len() >= MAX_DEFERRED_GLOBAL {
+            return Ok((Err("FIP-117: global pending deferred cap exceeded".to_string()),));
+        }
+        let contract_count = w
+            .deferred_executions
+            .values()
+            .filter(|e| e.effective_contract == eff)
+            .count();
+        if contract_count >= MAX_DEFERRED_PER_CONTRACT {
+            return Ok((Err("FIP-117: per-contract pending deferred cap exceeded".to_string()),));
+        }
+        let (slot_count, slot_gas) = w
+            .deferred_executions
+            .range((target_slot, 0)..=(target_slot, u64::MAX))
+            .fold((0usize, 0u64), |(c, g), (_, e)| (c + 1, g.saturating_add(e.gas_limit)));
+        if slot_count >= MAX_DEFERRED_PER_SLOT
+            || slot_gas.saturating_add(eff_gas) > MAX_DEFERRED_GAS_PER_SLOT
+        {
+            return Ok((Err("FIP-117: deferred slot capacity full".to_string()),));
+        }
+
+        if deferred_ctx.deferred_phase_funding {
+            let (_, _, free) = match w.custody_balances(&eff) {
+                Ok(b) => b,
+                Err(e) => return Ok((Err(e),)),
+            };
+            if free < prepaid_fort {
+                return Ok((Err(format!(
+                    "FIP-117: insufficient contract free custody balance for nested defer: need {prepaid_fort}, have {free}"
+                )),));
+            }
+            let cs = w.custody_states.entry(eff).or_default();
+            cs.custody_balance -= prepaid_fort;
+        }
+
+        let seq = w.deferred_next_seq;
+        w.deferred_next_seq = w.deferred_next_seq.saturating_add(1);
+        let mut id_pre = Vec::with_capacity(96);
+        id_pre.extend_from_slice(b"fort:fip117:id:v1:");
+        id_pre.extend_from_slice(&chain_id.to_le_bytes());
+        id_pre.extend_from_slice(&[0u8; 32]);
+        id_pre.extend_from_slice(&eff);
+        id_pre.extend_from_slice(&seq.to_le_bytes());
+        let defer_id = sha3_256(&id_pre);
+
+        w.deferred_escrow_total = w.deferred_escrow_total.saturating_add(prepaid_fort);
+        w.deferred_executions.insert(
+            (target_slot, seq),
+            DeferredExecution {
+                defer_id,
+                target_slot,
+                seq,
+                scheduled_timestamp_ms: timestamp,
+                effective_contract: eff,
+                guard_opcode,
+                body_opcode,
+                parameters,
+                gas_limit: eff_gas,
+                prepaid_fort,
+                scheduled_height: cur_height,
+            },
+        );
+        defer_id
+    };
+    if !deferred_ctx.deferred_phase_funding {
+        consume_host_fuel(&mut store, eff_gas)?;
+    }
+    Ok((Ok(defer_id.to_vec()),))
 }
 
 async fn exec_delegate_call_vm(
@@ -3468,6 +4130,28 @@ async fn exec_delegate_call_vm(
         ),));
     }
 
+    let child_deferred = {
+        let d = &mut store.data_mut().deferred;
+        let passthrough_op = if d.in_deferred_context && !d.deferred_opcode_entered {
+            match d.deferred_authorized_opcode {
+                Some(op) if payload.len() >= 4 && payload[..4] == op.to_be_bytes() => {
+                    d.deferred_opcode_entered = true;
+                    Some(op)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        DeferredFrameCtx {
+            in_deferred_context: passthrough_op.is_some(),
+            deferred_phase_funding: d.deferred_phase_funding,
+            deferred_authorized_opcode: passthrough_op,
+            deferred_opcode_entered: false,
+            deferred_inline_depth: d.deferred_inline_depth,
+            in_cloned_init: d.in_cloned_init,
+        }
+    };
     let child_frame = CallFrame { depth: parent.depth + 1, ..parent };
     let remaining_fuel = store.get_fuel().unwrap_or(0);
     let child_gas = eip150_child_fuel(remaining_fuel, gas_cap);
@@ -3482,6 +4166,7 @@ async fn exec_delegate_call_vm(
             child_gas,
             slot_journal,
             attachment,
+            child_deferred,
         )
         .await
         .map_err(|e| wasmtime::Error::msg(e.to_string()))?;
@@ -3542,6 +4227,12 @@ async fn exec_call_contract_vm(
 
     if let Err(e) = ensure_not_static(&parent, "call-contract") {
         return Ok((apply_expect_revert(expected_revert, Err(e)),));
+    }
+    if store.data().deferred.in_cloned_init {
+        return Ok((apply_expect_revert(
+            expected_revert,
+            Err("call-contract is forbidden inside cloned init frame".to_string()),
+        ),));
     }
     if parent.depth >= MAX_CALL_DEPTH {
         return Ok((apply_expect_revert(
@@ -3635,6 +4326,14 @@ async fn exec_call_contract_vm(
         is_static: false,
         depth: parent.depth + 1,
     };
+    let child_deferred = DeferredFrameCtx {
+        in_deferred_context: false,
+        deferred_phase_funding: store.data().deferred.deferred_phase_funding,
+        deferred_authorized_opcode: None,
+        deferred_opcode_entered: false,
+        deferred_inline_depth: store.data().deferred.deferred_inline_depth,
+        in_cloned_init: false,
+    };
     let remaining_fuel = store.get_fuel().unwrap_or(0);
     let child_gas = eip150_child_fuel(remaining_fuel, gas_cap);
     let res = vm
@@ -3648,6 +4347,7 @@ async fn exec_call_contract_vm(
             child_gas,
             slot_journal.clone(),
             Arc::new(Mutex::new(AttachmentConsumption::default())),
+            child_deferred,
         )
         .await
         .map_err(|e| wasmtime::Error::msg(e.to_string()))?;
@@ -3765,6 +4465,14 @@ async fn exec_static_call_vm(
         is_static: true,
         depth: parent.depth + 1,
     };
+    let child_deferred = DeferredFrameCtx {
+        in_deferred_context: false,
+        deferred_phase_funding: store.data().deferred.deferred_phase_funding,
+        deferred_authorized_opcode: None,
+        deferred_opcode_entered: false,
+        deferred_inline_depth: store.data().deferred.deferred_inline_depth,
+        in_cloned_init: false,
+    };
     let child_journal = Arc::new(Mutex::new(parent_journal.lock().unwrap().clone()));
     let remaining_fuel = store.get_fuel().unwrap_or(0);
     let child_gas = eip150_child_fuel(remaining_fuel, gas_cap);
@@ -3779,6 +4487,7 @@ async fn exec_static_call_vm(
             child_gas,
             child_journal.clone(),
             Arc::new(Mutex::new(AttachmentConsumption::default())),
+            child_deferred,
         )
         .await
         .map_err(|e| wasmtime::Error::msg(e.to_string()))?;

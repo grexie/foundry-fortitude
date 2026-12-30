@@ -79,11 +79,17 @@ interface IVm {
     /// Returns the current consensus epoch.
     function currentEpoch() external view returns (uint64);
 
-    /// Sets deterministic block timestamp in milliseconds since Unix epoch.
+    /// Sets deterministic block timestamp in milliseconds since Unix epoch (and executes due FIP-117 deferred calls).
     function warp(uint64 timestampMs) external;
 
     /// Sets deterministic block height.
     function roll(uint64 blockHeight) external;
+
+    /// Processes up to one block's bounded batch of due FIP-117 deferred executions and returns count processed.
+    function processDeferred() external returns (uint64);
+
+    /// Returns the number of pending FIP-117 deferred executions currently queued.
+    function pendingDeferredCount() external view returns (uint64);
 
     /// Asserts that a shielded deposit of `amount` base units occurs during the test.
     function expectShieldedDeposit(uint256 amount) external;

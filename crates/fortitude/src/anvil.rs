@@ -138,6 +138,7 @@ pub fn build_fortitude_anvil_router(
         .route("/receipt/{tx_hash}", get(handle_receipt))
         .route("/storage/{address}/{slot}", get(handle_storage))
         .route("/nullifier/{hash}", get(handle_nullifier))
+        .route("/deferred", get(handle_deferred))
         .route("/", post(handle_json_rpc))
         .route("/rpc", post(handle_json_rpc))
         .layer(DefaultBodyLimit::max(MAX_ANVIL_BODY_BYTES))
@@ -162,7 +163,7 @@ pub async fn run_fortitude_anvil(cfg: FortAnvilConfig) -> Result<()> {
         println!("    | (_| | | | | |  \\ V /  | | | |");
         println!("     \\__,_| |_| |_|   \\_/   |_| |_|\n");
         println!("    Chain ID:   {} (Fortitude Local Simulation Devnet)", cfg.chain_id);
-        println!("    Protocol:   V14 (WASI Preview 2 / FIP-4 / FIP-114 / FIP-115)");
+        println!("    Protocol:   V15 (WASI Preview 2 / FIP-4 / FIP-114 / FIP-115 / FIP-117 Deferred)");
         println!("    Mode:       simulation=true (instant local progress; no BFT quorum certificates)");
         println!("    Available Shielded Dev Accounts ({} FORT each):", cfg.balance);
         for (i, a) in dev_accounts.iter().enumerate() {
@@ -198,10 +199,11 @@ async fn handle_status(State(st): State<DevnetState>) -> impl IntoResponse {
         "epoch": w.cheatcodes.epoch,
         "timestamp_ms": w.cheatcodes.block_timestamp_ms,
         "state_root": root,
-        "protocol_version": 14,
-        "version": "0.8.7-anvil",
-        "min_sdk_version": "0.8.7",
+        "protocol_version": 15,
+        "version": "0.8.8-anvil",
+        "min_sdk_version": "0.8.8",
         "shielded_digest_version": 2,
+        "pending_deferred": w.deferred_executions.len(),
     }))
 }
 
@@ -439,6 +441,7 @@ async fn handle_tx(State(st): State<DevnetState>, Json(v): Json<Value>) -> impl 
         w.cheatcodes.block_timestamp_ms += MS_PER_BLOCK;
         w.cheatcodes.block_height
     };
+    let _ = st.vm.process_due_deferred(st.world.clone()).await;
     let tx_hash_bytes: [u8; 32] = Sha3_256::new()
         .chain_update(b"LOCAL_CALL_TX")
         .chain_update(to.0)
@@ -565,6 +568,37 @@ async fn handle_nullifier(
     (StatusCode::OK, Json(json!({ "nullifier": hex::encode(arr), "spent": spent })))
 }
 
+async fn handle_deferred(State(st): State<DevnetState>) -> impl IntoResponse {
+    let w = st.world.lock().unwrap();
+    let entries: Vec<Value> = w
+        .deferred_executions
+        .values()
+        .take(64)
+        .map(|e| {
+            json!({
+                "defer_id": hex::encode(e.defer_id),
+                "target_slot": e.target_slot,
+                "seq": e.seq,
+                "scheduled_timestamp_ms": e.scheduled_timestamp_ms,
+                "effective_contract": FortAddress(e.effective_contract).to_bech32m(),
+                "has_guard": e.guard_opcode.is_some(),
+                "gas_limit": e.gas_limit,
+                "prepaid_fort": e.prepaid_fort.to_string(),
+                "scheduled_height": e.scheduled_height,
+            })
+        })
+        .collect();
+    (
+        StatusCode::OK,
+        Json(json!({
+            "next_seq": w.deferred_next_seq,
+            "pending_count": w.deferred_executions.len(),
+            "escrow_total": w.deferred_escrow_total.to_string(),
+            "entries": entries,
+        })),
+    )
+}
+
 async fn handle_json_rpc(State(st): State<DevnetState>, Json(req): Json<Value>) -> impl IntoResponse {
     let id = req.get("id").cloned().unwrap_or(json!(1));
     let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
@@ -586,17 +620,22 @@ async fn handle_json_rpc(State(st): State<DevnetState>, Json(req): Json<Value>) 
                     "fort_advanceEpoch delta {delta} exceeds cap {MAX_ADVANCE_EPOCH_DELTA}"
                 ))
             } else {
-                let mut w = st.world.lock().unwrap();
-                w.cheatcodes.epoch = w.cheatcodes.epoch.saturating_add(delta);
-                let blocks = delta.saturating_mul(BLOCKS_PER_EPOCH);
-                w.cheatcodes.block_height = w.cheatcodes.block_height.saturating_add(blocks);
-                w.cheatcodes.block_timestamp_ms = w
-                    .cheatcodes
-                    .block_timestamp_ms
-                    .saturating_add(blocks.saturating_mul(MS_PER_BLOCK));
+                {
+                    let mut w = st.world.lock().unwrap();
+                    w.cheatcodes.epoch = w.cheatcodes.epoch.saturating_add(delta);
+                    let blocks = delta.saturating_mul(BLOCKS_PER_EPOCH);
+                    w.cheatcodes.block_height = w.cheatcodes.block_height.saturating_add(blocks);
+                    w.cheatcodes.block_timestamp_ms = w
+                        .cheatcodes
+                        .block_timestamp_ms
+                        .saturating_add(blocks.saturating_mul(MS_PER_BLOCK));
+                }
+                let deferred_executed = st.vm.process_due_deferred(st.world.clone()).await.unwrap_or(0);
+                let w = st.world.lock().unwrap();
                 Ok(json!({
                     "epoch": w.cheatcodes.epoch,
                     "height": w.cheatcodes.block_height,
+                    "deferred_executed": deferred_executed,
                     "simulation": true,
                 }))
             }

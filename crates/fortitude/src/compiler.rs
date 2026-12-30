@@ -311,7 +311,7 @@ pub fn resolve_forc_binary(project_root: &Path, configured: Option<&str>) -> Res
     }
 
     bail!(
-        "could not locate `forc` compiler binary. Install Fortitude v0.8.7+, place `forc` on PATH, \
+        "could not locate `forc` compiler binary. Install Fortitude v0.8.8+, place `forc` on PATH, \
          or set `FORTITUDE_FORC=/path/to/forc` in your environment"
     )
 }
@@ -368,7 +368,7 @@ pub fn resolve_fort_binary(project_root: &Path, configured: Option<&str>) -> Res
     }
 
     bail!(
-        "could not locate `fort` CLI binary. Install Fortitude v0.8.7+ or set `FORTITUDE_FORT=/path/to/fort`"
+        "could not locate `fort` CLI binary. Install Fortitude v0.8.8+ or set `FORTITUDE_FORT=/path/to/fort`"
     )
 }
 
