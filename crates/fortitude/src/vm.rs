@@ -26,7 +26,7 @@ use crate::{
         MAX_CRYPTO_INPUT_BYTES, MAX_DELEGATE_PAYLOAD_BYTES, MAX_EXTENSION_WINDOW, MAX_MEMO_BYTES,
         MAX_PUBKEY_BYTES, MAX_REBALANCE_OPS, MAX_RETURN_DATA_BYTES, MAX_SEALED_AEAD_BYTES,
         MAX_SIG_BYTES, MAX_STARK_PROOF_BYTES, MAX_STORAGE_KEY_BYTES, MAX_STORAGE_VALUE_BYTES,
-        MIN_BUCKET_AMOUNT, ML_KEM_768_CT_BYTES, ML_KEM_768_EK_BYTES, NATIVE_FORT_ASSET_ID,
+        MIN_BUCKET_AMOUNT, ML_KEM_1024_CT_BYTES, ML_KEM_1024_EK_BYTES, NATIVE_FORT_ASSET_ID,
         PqFuelSchedule, SigAlg, StateFuelSchedule, compute_custody_transform_context_hash,
         compute_note_commitment, derive_wallet_caller_tag, host_copy_fuel, sha3_256,
         validate_koala_spend_pk, verify_signature,
@@ -779,9 +779,9 @@ fn verify_and_build_sealed_note_cm(
     let spend_pk = parse_bytes32(&env.spend_pk, "envelope.spend-pk")?;
     validate_koala_spend_pk(&spend_pk)?;
     let blinding = parse_bytes32(&env.blinding, "envelope.blinding")?;
-    if env.kem_ciphertext.len() != ML_KEM_768_CT_BYTES {
+    if env.kem_ciphertext.len() != ML_KEM_1024_CT_BYTES {
         return Err(format!(
-            "envelope.kem-ciphertext must be {ML_KEM_768_CT_BYTES} bytes, got {}",
+            "envelope.kem-ciphertext must be {ML_KEM_1024_CT_BYTES}-byte ML-KEM-1024 ciphertext, got {}",
             env.kem_ciphertext.len()
         ));
     }
@@ -807,9 +807,9 @@ fn build_deterministic_push_note_cm(
 ) -> std::result::Result<[u8; 32], String> {
     let spend_pk = parse_bytes32(spend_pk_bytes, "spend-pk")?;
     validate_koala_spend_pk(&spend_pk)?;
-    if recipient_ek.len() != ML_KEM_768_EK_BYTES {
+    if recipient_ek.len() != ML_KEM_1024_EK_BYTES {
         return Err(format!(
-            "recipient-ek must be {ML_KEM_768_EK_BYTES}-byte ML-KEM-768 key, got {}",
+            "recipient-ek must be {ML_KEM_1024_EK_BYTES}-byte ML-KEM-1024 key, got {}",
             recipient_ek.len()
         ));
     }
@@ -3429,9 +3429,9 @@ fn register_host_interfaces(linker: &mut Linker<StoreData>) -> wasmtime::Result<
                         Ok(c) => c,
                         Err(e) => return Ok((Err(e),)),
                     };
-                    if uo.kem_ciphertext.len() != ML_KEM_768_CT_BYTES {
+                    if uo.kem_ciphertext.len() != ML_KEM_1024_CT_BYTES {
                         return Ok((Err(format!(
-                            "out-user-note.kem-ciphertext must be {ML_KEM_768_CT_BYTES} bytes, got {}",
+                            "out-user-note.kem-ciphertext must be {ML_KEM_1024_CT_BYTES}-byte ML-KEM-1024 ciphertext, got {}",
                             uo.kem_ciphertext.len()
                         )),));
                     }

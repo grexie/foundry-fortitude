@@ -1676,14 +1676,14 @@ contract InvariantSuiteTest is FortTest {
 #[tokio::test]
 async fn reaudit_defect_1_fort_zk_v087_leaf_vid_duplicate_out_cm_and_ftl2st02_vm_replay_rejection()
 {
-    // 1. Exact golden v0.8.7 leaf verifier ID & v0.8.7 constants.
+    // 1. Exact golden v0.8.10 leaf verifier ID & v0.8.10 constants (>100-bit proven FRI).
     assert_eq!(
         hex::encode(koala_leaf_verifier_id()),
-        "7924d1dd9c557ba286e8f7e4ad155d9b2ccba19a9e8dc1d798b2f42b83d162af"
+        "4e1c8d81a1e2bca57c292b146f56ec4e57e3454b49bf7832f3e13890057aa728"
     );
-    assert_eq!(MAX_KOALA_LEAF_BYTES, 131_072);
+    assert_eq!(MAX_KOALA_LEAF_BYTES, 262_144);
     assert_eq!(MAX_L2_PROOF_BYTES, 256 * 1024);
-    assert_eq!(MAX_CUSTODY_TRANSFORM_PROOF_BYTES, 196_608);
+    assert_eq!(MAX_CUSTODY_TRANSFORM_PROOF_BYTES, 262_144);
     assert_eq!(CUSTODY_CONTEXT_DOMAIN_V2, b"fort:fip115:modeb:ctx:v2:");
     assert_ne!(custody_transform_verifier_id(), [0u8; 32]);
 
@@ -1789,8 +1789,8 @@ async fn reaudit_defect_1_fort_zk_v087_leaf_vid_duplicate_out_cm_and_ftl2st02_vm
 pragma forlica ^0.8.4;
 
 contract L2V2Verifier {
-    function check(bytes32 vid, bytes memory proofLo, bytes memory proofHi, bytes memory stmt) external view returns (bool) {
-        return zk.verify(vid, abi.encodePacked(proofLo, proofHi), stmt);
+    function check(bytes32 vid, bytes memory p0, bytes memory p1, bytes memory p2, bytes memory stmt) external view returns (bool) {
+        return zk.verify(vid, abi.encodePacked(p0, p1, p2), stmt);
     }
 }
 "#;
@@ -1829,14 +1829,16 @@ contract L2V2Verifier {
         &vid_v2, &proof_v2, &stmt_v2, true, chain_id, &c1_addr.0, true
     ));
 
-    let check_sig = ParsedSignature::parse("check(bytes32,bytes,bytes,bytes)(bool)").unwrap();
-    let mid_v2 = proof_v2.len() / 2;
+    let check_sig = ParsedSignature::parse("check(bytes32,bytes,bytes,bytes,bytes)(bool)").unwrap();
+    let t1 = proof_v2.len() / 3;
+    let t2 = (proof_v2.len() * 2) / 3;
     let payload = encode_call(
         &check_sig,
         &[
             format!("0x{}", hex::encode(vid_v2)),
-            format!("0x{}", hex::encode(&proof_v2[..mid_v2])),
-            format!("0x{}", hex::encode(&proof_v2[mid_v2..])),
+            format!("0x{}", hex::encode(&proof_v2[..t1])),
+            format!("0x{}", hex::encode(&proof_v2[t1..t2])),
+            format!("0x{}", hex::encode(&proof_v2[t2..])),
             format!("0x{}", hex::encode(&stmt_v2)),
         ],
     )

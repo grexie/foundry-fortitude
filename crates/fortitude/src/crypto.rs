@@ -28,7 +28,10 @@ pub const NATIVE_FORT_ASSET_ID: [u8; 32] = [0u8; 32];
 /// Reserved FIP-4 constructor / `init` selector (`0x00000000`, Protocol V12).
 pub const INIT_SELECTOR: [u8; 4] = [0x00, 0x00, 0x00, 0x00];
 
-/// Exact FIPS 203 ML-KEM-768 encapsulation key and ciphertext sizes.
+/// Exact FIPS 203 ML-KEM-1024 encapsulation key and ciphertext sizes (`FIP-118`, Protocol V16+).
+pub const ML_KEM_1024_EK_BYTES: usize = 1_568;
+pub const ML_KEM_1024_CT_BYTES: usize = 1_568;
+/// Legacy FIPS 203 ML-KEM-768 encapsulation key and ciphertext sizes (pre-FIP-118).
 pub const ML_KEM_768_EK_BYTES: usize = 1_184;
 pub const ML_KEM_768_CT_BYTES: usize = 1_088;
 /// Canonical fixed-size `EncryptedNote` AEAD framing: `ephemeral_tag(4) || mac(32) || ciphertext(144)`.
@@ -40,7 +43,7 @@ pub const MAX_STORAGE_KEY_BYTES: usize = 256;
 pub const MAX_STORAGE_VALUE_BYTES: usize = 65_536;
 pub const MAX_RETURN_DATA_BYTES: usize = 65_536;
 pub const MAX_CRYPTO_INPUT_BYTES: usize = 65_536;
-pub const MAX_STARK_PROOF_BYTES: usize = 256 * 1024 + 256;
+pub const MAX_STARK_PROOF_BYTES: usize = 512 * 1024 + 256;
 pub const MAX_PUBKEY_BYTES: usize = 4_096;
 pub const MAX_SIG_BYTES: usize = 20_000;
 pub const MAX_MEMO_BYTES: usize = 64;
