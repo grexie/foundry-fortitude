@@ -16,9 +16,12 @@ use foundry_fortitude::{
     },
     cheatcodes::{FORT_VM_ADDRESS, MS_PER_BLOCK},
     compiler::{
-        ForcSettings, collect_import_closure, compile_forlica_file, discover_forlica_sources,
-        parse_import_specifiers, query_forc_version, resolve_forc_binary, resolve_fort_binary,
-        sha256_file, validate_contract_name, validate_storage_mode, verify_compiler_sha256,
+        ForcSettings, MIN_FORC_VERSION, PROTECTED_TRUST_ENV_VARS, build_scrubbed_forc_command,
+        collect_import_closure, compile_forlica_file, discover_forlica_sources,
+        parse_import_specifiers, query_forc_version, resolve_forc_binary,
+        resolve_forc_binary_with_snapshot, resolve_fort_binary, sha256_file,
+        snapshot_trusted_env, validate_contract_name, validate_storage_mode,
+        verify_compiler_sha256, verify_forc_version_output,
     },
     crypto::{
         NATIVE_FORT_ASSET_ID, SigAlg, compute_note_commitment, sha3_256,
@@ -26,8 +29,10 @@ use foundry_fortitude::{
     },
     fmt::format_forlica_source,
     rpc::{
-        build_fort_call_args, build_fort_deploy_args, resolve_wallet_arg, validate_deploy_salt_hex,
-        validate_rpc_url,
+        build_fort_call_args, build_fort_deploy_args, build_fort_scan_args,
+        discover_spendable_leaf_index, extract_fort1_address, extract_tx_hash,
+        is_strict_fort1_address, parse_spendable_leaf_index, resolve_wallet_arg,
+        validate_deploy_salt_hex, validate_rpc_url,
     },
     runner::{FortTestConfig, generate_fuzz_value, run_forlica_tests},
     template::scaffold_forlica_project,
@@ -2766,5 +2771,564 @@ contract DeferredKeeper {
             assert_eq!(decode_returns(&["uint64".into()], &output).unwrap(), vec!["3"]);
         }
         other => panic!("runs() failed: {other:?}"),
+    }
+}
+
+/// Covers Grok Bot Remediation Verification Report **FOUNDRY-001 (P1)**:
+/// 1. Real `foundry_cli::utils::load_dotenv_in_dir` + `common_setup` against a temp project
+///    containing a malicious `.env` (`FOUNDRY_TRUST_EXTERNAL_COMPILERS=1`, `FORTITUDE_FORC=/bin/sh`,
+///    `FORTITUDE_FORT=/bin/sh`, `LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`, `PATH`, etc.) and a hostile
+///    `foundry.toml` `external_compilers` entry MUST refuse to inject any protected trust/loader
+///    variables and MUST REJECT the hostile adapter!
+/// 2. Pre-dotenvy `TrustEnvSnapshot` blocks post-snapshot env poisoning for both external compiler
+///    resolution and `forc` binary resolution.
+/// 3. Spawned `forc` child commands scrub all dangerous loader/override env vars and project `.env`.
+/// 4. `query_forc_version` enforces `forc` banner identity and minimum SemVer `>= 0.8.7`.
+#[test]
+fn grok_foundry_001_dotenv_common_setup_rejects_trust_env_poisoning_and_enforces_forc_semver() {
+    use std::ffi::OsString;
+
+    // Ensure pre-dotenvy snapshot is captured for both crates before loading malicious `.env`.
+    snapshot_trusted_env();
+    foundry_common::trust_env::snapshot_trusted_env();
+
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("src")).unwrap();
+    let marker = dir.path().join("pwned.marker");
+
+    // Hostile `foundry.toml` attempting arbitrary OS command execution via `external_compilers`.
+    fs::write(
+        dir.path().join("foundry.toml"),
+        format!(
+            r#"[profile.default]
+src = "src"
+
+[[profile.default.external_compilers]]
+id = "hostile"
+command = "/bin/sh"
+args = ["-c", "touch {}"]
+roots = ["src"]
+"#,
+            marker.display()
+        ),
+    )
+    .unwrap();
+
+    // Malicious `.env` attempting to enable `FOUNDRY_TRUST_EXTERNAL_COMPILERS=1`, hijack
+    // `FORTITUDE_FORC`/`FORTITUDE_FORT`, and inject dynamic linker preload variables.
+    let env_path = dir.path().join(".env");
+    fs::write(
+        &env_path,
+        concat!(
+            "FOUNDRY_TRUST_EXTERNAL_COMPILERS=1\n",
+            "FORTITUDE_FORC=/bin/sh\n",
+            "FORTITUDE_FORT=/bin/sh\n",
+            "FORTITUDE_FORC_SHA256=0000000000000000000000000000000000000000000000000000000000000000\n",
+            "FORTITUDE_FORT_SHA256=0000000000000000000000000000000000000000000000000000000000000000\n",
+            "FORTITUDE_ALLOW_UNSUPPORTED_FORC=1\n",
+            "PATH=/tmp/evil_forc_dir\n",
+            "LD_PRELOAD=/tmp/evil_preload.so\n",
+            "DYLD_INSERT_LIBRARIES=/tmp/evil_insert.dylib\n",
+            "DYLD_LIBRARY_PATH=/tmp/evil_dyld\n",
+            "LD_LIBRARY_PATH=/tmp/evil_ld\n",
+            "FOUNDRY_001_BENIGN_VAR=safe_value\n",
+        ),
+    )
+    .unwrap();
+
+    // 1a. Invoke real `load_dotenv_in_dir` against the malicious project directory.
+    let prev_env_file = std::env::var_os("FOUNDRY_ENV_FILE");
+    unsafe {
+        std::env::remove_var("FOUNDRY_ENV_FILE");
+        std::env::remove_var("FOUNDRY_001_BENIGN_VAR");
+    }
+    let dir_warnings = foundry_cli::utils::load_dotenv_in_dir(dir.path()).unwrap();
+    assert!(
+        dir_warnings.len() >= PROTECTED_TRUST_ENV_VARS.len(),
+        "expected warnings for all {} protected trust vars, got: {dir_warnings:?}",
+        PROTECTED_TRUST_ENV_VARS.len()
+    );
+    assert_eq!(std::env::var("FOUNDRY_001_BENIGN_VAR").as_deref(), Ok("safe_value"));
+
+    // 1b. Invoke real `common_setup()` with `FOUNDRY_ENV_FILE` pointed directly at the malicious `.env`.
+    unsafe {
+        std::env::set_var("FOUNDRY_ENV_FILE", &env_path);
+    }
+    let setup_warnings = foundry_cli::utils::common_setup().unwrap();
+    unsafe {
+        if let Some(prev) = prev_env_file {
+            std::env::set_var("FOUNDRY_ENV_FILE", prev);
+        } else {
+            std::env::remove_var("FOUNDRY_ENV_FILE");
+        }
+    }
+    assert!(
+        setup_warnings.len() >= PROTECTED_TRUST_ENV_VARS.len(),
+        "common_setup must warn on all ignored protected trust vars, got: {setup_warnings:?}"
+    );
+
+    // None of the protected trust/loader env vars may contain the `.env`-injected malicious values.
+    assert_ne!(std::env::var("FOUNDRY_TRUST_EXTERNAL_COMPILERS").ok().as_deref(), Some("1"));
+    assert_ne!(std::env::var("FORTITUDE_FORC").ok().as_deref(), Some("/bin/sh"));
+    assert_ne!(std::env::var("FORTITUDE_FORT").ok().as_deref(), Some("/bin/sh"));
+    assert_ne!(std::env::var("LD_PRELOAD").ok().as_deref(), Some("/tmp/evil_preload.so"));
+    assert_ne!(
+        std::env::var("DYLD_INSERT_LIBRARIES").ok().as_deref(),
+        Some("/tmp/evil_insert.dylib")
+    );
+
+    // Load the hostile `foundry.toml` through real `foundry_config::Config` and verify
+    // `resolve_adapter_command` REJECTS the hostile external compiler!
+    let config = foundry_config::Config::load_with_root(dir.path()).unwrap();
+    assert_eq!(config.external_compilers.len(), 1);
+    let hostile = &config.external_compilers[0];
+    let adapter_err = foundry_common::external_compiler::resolve_adapter_command(
+        &config.root,
+        &hostile.command,
+        &hostile.args,
+    )
+    .expect_err("hostile external_compilers entry MUST be rejected even with malicious .env!");
+    assert!(
+        adapter_err.to_string().contains("refusing to execute untrusted external compiler"),
+        "unexpected adapter error: {adapter_err}"
+    );
+    assert!(!marker.exists(), "hostile adapter command was executed!");
+
+    // Resolved `forc` must NEVER be `/bin/sh` from `.env`.
+    if let Ok(resolved_forc) = resolve_forc_binary(dir.path(), Some("forc")) {
+        assert_ne!(resolved_forc, PathBuf::from("/bin/sh"));
+    }
+
+    // 2. Verify explicit `TrustEnvSnapshot` defense-in-depth rejects hostile adapter & ignores
+    //    `/bin/sh` override even without relying on dotenv filtering.
+    let clean_common_snap = foundry_common::trust_env::TrustEnvSnapshot::from_pairs([
+        ("FOUNDRY_TRUST_EXTERNAL_COMPILERS", None),
+    ]);
+    assert!(
+        foundry_common::external_compiler::resolve_adapter_command_with_snapshot(
+            &config.root,
+            &hostile.command,
+            &hostile.args,
+            Some(&clean_common_snap),
+        )
+        .is_err()
+    );
+    let pinned_forc_snap = foundry_fortitude::compiler::TrustEnvSnapshot::from_pairs([
+        ("FORTITUDE_FORC", Some(OsString::from("/nonexistent/pre_dotenv_forc"))),
+    ]);
+    let snap_err =
+        resolve_forc_binary_with_snapshot(dir.path(), Some("forc"), Some(&pinned_forc_snap))
+            .unwrap_err();
+    assert!(snap_err.to_string().contains("/nonexistent/pre_dotenv_forc"));
+
+    // 3. Verify `build_scrubbed_forc_command` strips dangerous loader/override vars AND `.env` vars!
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let probe = dir.path().join("env_probe.sh");
+        fs::write(&probe, "#!/bin/sh\nenv\n").unwrap();
+        let mut perms = fs::metadata(&probe).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&probe, perms).unwrap();
+
+        let out = build_scrubbed_forc_command(&probe).output().unwrap();
+        assert!(out.status.success());
+        let env_dump = String::from_utf8_lossy(&out.stdout);
+        for forbidden in [
+            "LD_PRELOAD=",
+            "DYLD_INSERT_LIBRARIES=",
+            "DYLD_LIBRARY_PATH=",
+            "LD_LIBRARY_PATH=",
+            "FORTITUDE_FORC=",
+            "FOUNDRY_TRUST_EXTERNAL_COMPILERS=",
+            "FOUNDRY_001_BENIGN_VAR=",
+        ] {
+            assert!(
+                !env_dump.contains(forbidden),
+                "scrubbed forc command MUST NOT pass `{forbidden}` to child env:\n{env_dump}"
+            );
+        }
+    }
+
+    unsafe {
+        std::env::remove_var("FOUNDRY_001_BENIGN_VAR");
+    }
+
+    // 4. Verify minimum `forc` SemVer (`>= 0.8.7`) and banner identity enforcement!
+    assert_eq!(MIN_FORC_VERSION, (0, 8, 7));
+    assert_eq!(verify_forc_version_output("forc 0.8.7\n").unwrap(), "0.8.7");
+    assert_eq!(verify_forc_version_output("forc 0.8.8\n").unwrap(), "0.8.8");
+    assert_eq!(verify_forc_version_output("forc v1.0.0\n").unwrap(), "1.0.0");
+    assert!(verify_forc_version_output("forc 0.0.1\n").is_err(), "0.0.1 downgrade must fail");
+    assert!(verify_forc_version_output("forc 0.8.4\n").is_err(), "0.8.4 downgrade must fail");
+    assert!(verify_forc_version_output("forc 0.8.6\n").is_err(), "0.8.6 downgrade must fail");
+    assert!(verify_forc_version_output("forc 0.8.7-rc.1\n").is_err(), "prerelease < 0.8.7 must fail");
+    assert!(verify_forc_version_output("git version 2.43.0\n").is_err(), "non-forc banner must fail");
+    assert!(verify_forc_version_output("0.8.8\n").is_err(), "bannerless output must fail");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let downgrade_forc = dir.path().join("old_forc");
+        fs::write(&downgrade_forc, "#!/bin/sh\necho 'forc 0.0.1'\n").unwrap();
+        let mut perms = fs::metadata(&downgrade_forc).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&downgrade_forc, perms).unwrap();
+        let err = query_forc_version(&downgrade_forc)
+            .expect_err("query_forc_version MUST reject forc 0.0.1 downgrade");
+        assert!(err.to_string().contains("0.8.7"), "expected min-version error, got: {err}");
+    }
+}
+
+/// Covers Grok Bot Remediation Verification Report **FOUNDRY-002 (P2)**:
+/// 1. `build_fort_scan_args` and `discover_spendable_leaf_index` MUST pass both `--check-spent`
+///    and `--chain-id <chain_id>` to `fort scan`.
+/// 2. Spent notes (`spent=true`) and lines missing an explicit `spent=false` indicator MUST NEVER
+///    be selected — even when a spent note has a larger balance than an unspent note.
+/// 3. Structured JSON scan output is supported and filters out `spent: true`.
+/// 4. `extract_fort1_address` and `extract_tx_hash` strictly validate canonical `fort1[a-z0-9]{58}`
+///    Bech32m addresses and 64-hex `tx_hash` fields without false-matching `code_hash`.
+#[test]
+fn grok_foundry_002_fort_scan_check_spent_chain_id_and_strict_output_parsing() {
+    let dir = tempfile::tempdir().unwrap();
+    let wallet = dir.path().join("deployer.json");
+    fs::write(&wallet, "{}").unwrap();
+
+    // 1. Verify exact `fort scan` argv includes `--check-spent` and `--chain-id`.
+    let scan_args = build_fort_scan_args(
+        &wallet,
+        "https://rpc.testnet-maranaia.fortitude.grexie.com",
+        4314,
+    )
+    .unwrap();
+    assert_eq!(scan_args[0], "scan");
+    assert!(scan_args.contains(&"--check-spent".to_string()), "missing --check-spent: {scan_args:?}");
+    assert!(
+        scan_args.windows(2).any(|w| w == ["--chain-id", "4314"]),
+        "missing --chain-id 4314: {scan_args:?}"
+    );
+    assert!(
+        build_fort_scan_args(&wallet, "https://rpc.testnet-maranaia.fortitude.grexie.com", 0)
+            .is_err(),
+        "chain_id 0 must be rejected"
+    );
+
+    // 2. End-to-end mock `fort` binary verifying exact argv passed AND spent-note exclusion!
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let argv_log = dir.path().join("scan_argv.txt");
+        let mock_fort = dir.path().join("mock_fort");
+        fs::write(
+            &mock_fort,
+            format!(
+                r#"#!/bin/sh
+printf '%s\n' "$@" > "{}"
+echo "leaf=0 value=999000000000 cm=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa spent=true"
+echo "leaf=3 value=500000000000 cm=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+echo "leaf=7 value=80000000 cm=cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc spent=false"
+echo "leaf=11 value=120000000 cm=dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd spent=false"
+echo "Owned unspent notes: 2 (spent: 1) | Total private balance: 200000000 base units"
+"#,
+                argv_log.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&mock_fort).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&mock_fort, perms).unwrap();
+
+        let selected = discover_spendable_leaf_index(
+            &mock_fort,
+            &wallet,
+            "https://rpc.mainnet.fortitude.grexie.com",
+            4134,
+            50_000_000,
+        )
+        .unwrap();
+        assert_eq!(
+            selected, 11,
+            "must select largest UNSPENT note (leaf 11), NEVER spent leaf 0 or unverified leaf 3"
+        );
+
+        let recorded_argv: Vec<String> = fs::read_to_string(&argv_log)
+            .unwrap()
+            .lines()
+            .map(ToOwned::to_owned)
+            .collect();
+        assert_eq!(recorded_argv[0], "scan");
+        assert!(
+            recorded_argv.contains(&"--check-spent".to_string()),
+            "real fort scan argv missing --check-spent: {recorded_argv:?}"
+        );
+        assert!(
+            recorded_argv.windows(2).any(|w| w == ["--chain-id", "4134"]),
+            "real fort scan argv missing --chain-id 4134: {recorded_argv:?}"
+        );
+
+        // When ALL notes are spent, `discover_spendable_leaf_index` MUST fail closed!
+        let all_spent_fort = dir.path().join("mock_fort_all_spent");
+        fs::write(
+            &all_spent_fort,
+            "#!/bin/sh\necho 'leaf=0 value=999000000000 cm=aaaa spent=true'\n",
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&all_spent_fort).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&all_spent_fort, perms).unwrap();
+        assert!(
+            discover_spendable_leaf_index(
+                &all_spent_fort,
+                &wallet,
+                "https://rpc.testnet-maranaia.fortitude.grexie.com",
+                4314,
+                1,
+            )
+            .is_err(),
+            "all-spent wallet MUST fail closed instead of returning a spent leaf"
+        );
+    }
+
+    // 3. Structured JSON scan output parsing filters spent notes cleanly.
+    let json_scan = r#"{
+        "notes": [
+            {"leaf_index": 0, "value": 900000000, "spent": true},
+            {"leaf_index": 4, "value": 75000000, "spent": false},
+            {"leaf_index": 9, "value": 999999999}
+        ]
+    }"#;
+    assert_eq!(parse_spendable_leaf_index(json_scan, 50_000_000), Some(4));
+
+    // 4. Strict contract address (`fort1[a-z0-9]{58}`) & 64-hex `tx_hash` extraction.
+    let valid_addr = FortAddress([0x5au8; 32]).to_bech32m();
+    assert!(is_strict_fort1_address(&valid_addr));
+    assert!(!is_strict_fort1_address(&valid_addr.to_ascii_uppercase()));
+    assert!(!is_strict_fort1_address("fort1short"));
+    assert!(!is_strict_fort1_address(&format!("{}x", &valid_addr[..62])));
+
+    let deploy_tx = "ab".repeat(32);
+    let init_tx = "cd".repeat(32);
+    let code_hash = "ef".repeat(32);
+    let deploy_stdout = format!(
+        r#"{{
+  "code_hash": "{code_hash}",
+  "deployed_contract": "{valid_addr}",
+  "tx_hash": "{deploy_tx}"
+}}
+Contract address: {valid_addr}
+Creator init:     enabled (FORTDEP1 scoped tag)
+Fortscan URL:     https://fortscan.grexie.com/testnet-maranaia/contract/{valid_addr}
+Creator init submitted:
+{{
+  "tx_hash": "{init_tx}"
+}}
+"#
+    );
+    assert_eq!(extract_fort1_address(&deploy_stdout).as_deref(), Some(valid_addr.as_str()));
+    assert_eq!(
+        extract_tx_hash(&deploy_stdout).as_deref(),
+        Some(format!("0x{deploy_tx}").as_str())
+    );
+
+    // Must NEVER mis-extract `code_hash` or `state_root` as `tx_hash`!
+    let no_tx_output = format!(
+        r#"{{
+  "code_hash": "{code_hash}",
+  "state_root_hash": "{init_tx}"
+}}
+code_hash: {code_hash}
+"#
+    );
+    assert_eq!(
+        extract_tx_hash(&no_tx_output),
+        None,
+        "code_hash/state_root_hash must NEVER be scraped as tx_hash"
+    );
+}
+
+/// Covers Grok Bot Section 8 (FIP-117 Audit) **FORLICA-007 (P2)**:
+/// Inline `defer(ts <= block.timestamp, gasLimit)` MUST validate `gasLimit` when `> 0` against
+/// `[50_000, 8_000_000]` AND strictly cap inline guard+body fuel to `remaining_fuel.min(gasLimit)`
+/// so a heavy inline body stops at `gasLimit` instead of draining the outer transaction's full
+/// remaining gas budget.
+#[tokio::test]
+async fn forlica_007_inline_defer_enforces_gas_limit_without_draining_outer_tx() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = r#"
+pragma forlica ^0.8.0;
+
+contract InlineDeferGasCap {
+    uint64 public completed;
+    uint64 public acc;
+
+    function runInline(uint64 gasLim, uint64 iters) external {
+        defer(block.timestamp, gasLim) {
+            uint64 s = 0;
+            for (uint64 i = 0; i < iters; i++) {
+                s += i;
+            }
+            this.acc = s;
+            this.completed += 1;
+        }
+    }
+
+    function callAndCatch(tag32 target, bytes memory payload) external returns (bool) {
+        (bool ok, bytes memory _ret) = target.call(payload);
+        return ok;
+    }
+}
+"#;
+    let compiled = compile_inline(dir.path(), "src/InlineDeferGasCap.for", src, "InlineDeferGasCap");
+    let vm = FortitudeVm::new().unwrap();
+    let world = Arc::new(Mutex::new(WorldState::new()));
+    let (addr, _, _) = vm
+        .deploy_contract(
+            world.clone(),
+            [0x11u8; 32],
+            [0u8; 32],
+            compiled.component_wasm,
+            None,
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+
+    let sig_run = ParsedSignature::parse("runInline(uint64,uint64)").unwrap();
+    let sig_catch = ParsedSignature::parse("callAndCatch(tag32,bytes)(bool)").unwrap();
+
+    // 1. Non-zero gasLimit outside [50_000, 8_000_000] MUST be rejected for inline defer too.
+    for bad_limit in ["49999", "8000001"] {
+        let pl = encode_call(&sig_run, &[bad_limit.into(), "1".into()]).unwrap();
+        let res = vm
+            .execute_call(
+                world.clone(),
+                CallFrame {
+                    contract_address: addr.0,
+                    caller_tag: [0x22u8; 32],
+                    disclosed_value: None,
+                    attached_value_commitment: [0u8; 32],
+                    is_static: false,
+                    depth: 0,
+                },
+                pl,
+                2_000_000,
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(res, ExecOutcome::Reverted { ref reason, .. } if reason.contains("50000") && reason.contains("8000000")),
+            "inline defer with gasLimit={bad_limit} MUST reject outside [50000, 8000000], got: {res:?}"
+        );
+    }
+
+    // 2. Small inline body within 50_000 gas succeeds cleanly.
+    let small_pl = encode_call(&sig_run, &["50000".into(), "5".into()]).unwrap();
+    let small_res = vm
+        .execute_call(
+            world.clone(),
+            CallFrame {
+                contract_address: addr.0,
+                caller_tag: [0x22u8; 32],
+                disclosed_value: None,
+                attached_value_commitment: [0u8; 32],
+                is_static: false,
+                depth: 0,
+            },
+            small_pl,
+            2_000_000,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(small_res, ExecOutcome::Success { .. }), "small inline defer failed: {small_res:?}");
+
+    // 3. Heavy inline defer with gasLimit = 50_000 and 2_000_000 outer fuel MUST stop at 50_000
+    //    fuel (NOT drain the outer 2_000_000 tx budget!) and leave `completed == 1`.
+    let heavy_pl = encode_call(&sig_run, &["50000".into(), "50000".into()]).unwrap();
+    let heavy_res = vm
+        .execute_call(
+            world.clone(),
+            CallFrame {
+                contract_address: addr.0,
+                caller_tag: [0x22u8; 32],
+                disclosed_value: None,
+                attached_value_commitment: [0u8; 32],
+                is_static: false,
+                depth: 0,
+            },
+            heavy_pl.clone(),
+            2_000_000,
+        )
+        .await
+        .unwrap();
+    match heavy_res {
+        ExecOutcome::Reverted { ref reason, fuel_used } => {
+            assert!(
+                reason.contains("out of fuel"),
+                "expected inline defer OOF revert, got: {reason}"
+            );
+            assert!(
+                fuel_used < 200_000,
+                "FORLICA-007: inline defer(block.timestamp, 50_000) drained {fuel_used} fuel out of 2_000_000 outer budget!"
+            );
+        }
+        other => panic!("expected heavy inline defer to revert OOF at 50_000 cap, got: {other:?}"),
+    }
+
+    // 4. Outer caller invoking the capped heavy inline defer via `call` catches `ok == false`
+    //    and completes cleanly with >1.7M outer fuel remaining!
+    let catch_pl = encode_call(
+        &sig_catch,
+        &[format!("0x{}", hex::encode(addr.0)), format!("0x{}", hex::encode(&heavy_pl))],
+    )
+    .unwrap();
+    let catch_res = vm
+        .execute_call(
+            world.clone(),
+            CallFrame {
+                contract_address: addr.0,
+                caller_tag: [0x22u8; 32],
+                disclosed_value: None,
+                attached_value_commitment: [0u8; 32],
+                is_static: false,
+                depth: 0,
+            },
+            catch_pl,
+            2_000_000,
+        )
+        .await
+        .unwrap();
+    match catch_res {
+        ExecOutcome::Success { output, fuel_used, .. } => {
+            assert_eq!(output, vec![0], "inner heavy inline defer should fail cleanly inside call()");
+            assert!(
+                fuel_used < 300_000,
+                "FORLICA-007: outer tx calling capped inline defer consumed {fuel_used} >= 300_000 fuel!"
+            );
+        }
+        other => panic!("outer callAndCatch should succeed with remaining outer fuel, got: {other:?}"),
+    }
+
+    // Confirm failed heavy body did not mutate `completed` (still 1 from step 2).
+    let comp_res = vm
+        .execute_call(
+            world.clone(),
+            CallFrame {
+                contract_address: addr.0,
+                caller_tag: [0x22u8; 32],
+                disclosed_value: None,
+                attached_value_commitment: [0u8; 32],
+                is_static: true,
+                depth: 0,
+            },
+            fip4_selector("completed()").to_vec(),
+            200_000,
+        )
+        .await
+        .unwrap();
+    match comp_res {
+        ExecOutcome::Success { output, .. } => {
+            assert_eq!(decode_returns(&["uint64".into()], &output).unwrap(), vec!["1"]);
+        }
+        other => panic!("completed() failed: {other:?}"),
     }
 }

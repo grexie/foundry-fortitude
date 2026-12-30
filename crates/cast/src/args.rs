@@ -143,6 +143,8 @@ pub fn run() -> Result<()> {
 
 /// Setup the global logger and other utilities.
 pub fn setup() -> Result<Vec<String>> {
+    #[cfg(feature = "fortitude")]
+    foundry_fortitude::compiler::snapshot_trusted_env();
     let warnings = utils::common_setup()?;
     utils::subscriber();
 

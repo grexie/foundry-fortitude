@@ -199,9 +199,9 @@ async fn handle_status(State(st): State<DevnetState>) -> impl IntoResponse {
         "epoch": w.cheatcodes.epoch,
         "timestamp_ms": w.cheatcodes.block_timestamp_ms,
         "state_root": root,
-        "protocol_version": 15,
-        "version": "0.8.8-anvil",
-        "min_sdk_version": "0.8.8",
+        "protocol_version": 16,
+        "version": "0.8.9-anvil",
+        "min_sdk_version": "0.8.9",
         "shielded_digest_version": 2,
         "pending_deferred": w.deferred_executions.len(),
     }))

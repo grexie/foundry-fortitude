@@ -481,7 +481,19 @@ impl AdapterProcess {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         if forward_toolchain_env {
-            for key in ["PATH", "HOME", "USER", "FORTITUDE_FORC", "FORTITUDE_FORT"] {
+            for key in [
+                "PATH",
+                "FORTITUDE_FORC",
+                "FORTITUDE_FORT",
+                "FORTITUDE_FORC_SHA256",
+                "FORTITUDE_FORT_SHA256",
+                "FORTITUDE_ALLOW_UNSUPPORTED_FORC",
+            ] {
+                if let Some(val) = crate::trust_env::trusted_env_var_os(key) {
+                    cmd.env(key, val);
+                }
+            }
+            for key in ["HOME", "USER", "TMPDIR", "TEMP", "TMP"] {
                 if let Some(val) = std::env::var_os(key) {
                     cmd.env(key, val);
                 }
@@ -916,10 +928,12 @@ fn normalize_root_path(path: &Path) -> Result<&Path> {
 
 const TRUST_EXTERNAL_COMPILERS_ENV: &str = "FOUNDRY_TRUST_EXTERNAL_COMPILERS";
 
-fn trust_external_compilers_enabled() -> bool {
-    std::env::var(TRUST_EXTERNAL_COMPILERS_ENV)
-        .ok()
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+fn trust_external_compilers_enabled_with(snapshot: Option<&crate::trust_env::TrustEnvSnapshot>) -> bool {
+    let val = match snapshot {
+        Some(snap) => snap.var(TRUST_EXTERNAL_COMPILERS_ENV),
+        None => crate::trust_env::trusted_env_var(TRUST_EXTERNAL_COMPILERS_ENV),
+    };
+    val.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
 }
 
 fn is_trusted_builtin_adapter_name(name: &OsStr) -> bool {
@@ -1008,7 +1022,7 @@ fn resolve_trusted_builtin_adapter(root: &Path, command: &Path) -> Result<PathBu
                 return Ok(safe);
             }
         }
-        if let Some(path_var) = std::env::var_os("PATH") {
+        if let Some(path_var) = crate::trust_env::trusted_env_var_os("PATH") {
             for dir in std::env::split_paths(&path_var) {
                 if dir.as_os_str().is_empty() || !dir.is_absolute() {
                     continue;
@@ -1038,7 +1052,24 @@ fn resolve_trusted_builtin_adapter(root: &Path, command: &Path) -> Result<PathBu
     bail!("`{}` is not a trusted built-in adapter", command.display())
 }
 
-fn resolve_adapter_command(root: &Path, command: &Path, args: &[String]) -> Result<(PathBuf, bool)> {
+/// Resolves an external compiler adapter command under Foundry's trust policy.
+///
+/// Only the built-in `forlica-foundry-adapter` binary outside the project root in a trusted
+/// toolchain directory is allowed without an explicit pre-dotenvy
+/// `FOUNDRY_TRUST_EXTERNAL_COMPILERS=1` opt-in.
+pub fn resolve_adapter_command(root: &Path, command: &Path, args: &[String]) -> Result<(PathBuf, bool)> {
+    resolve_adapter_command_with_snapshot(root, command, args, None)
+}
+
+/// Resolves an external compiler adapter command against an explicit pre-dotenvy
+/// [`crate::trust_env::TrustEnvSnapshot`].
+pub fn resolve_adapter_command_with_snapshot(
+    root: &Path,
+    command: &Path,
+    args: &[String],
+    snapshot: Option<&crate::trust_env::TrustEnvSnapshot>,
+) -> Result<(PathBuf, bool)> {
+    let trusted_opt_in = trust_external_compilers_enabled_with(snapshot);
     let is_builtin_bare = command.components().count() == 1
         && matches!(command.components().next(), Some(Component::Normal(name)) if is_trusted_builtin_adapter_name(name));
     let is_builtin_abs = command.is_absolute() && is_trusted_builtin_adapter_path(command);
@@ -1046,12 +1077,12 @@ fn resolve_adapter_command(root: &Path, command: &Path, args: &[String]) -> Resu
     if (is_builtin_bare || is_builtin_abs) && args.is_empty() {
         match resolve_trusted_builtin_adapter(root, command) {
             Ok(resolved) => return Ok((resolved, true)),
-            Err(err) if !trust_external_compilers_enabled() => return Err(err),
+            Err(err) if !trusted_opt_in => return Err(err),
             Err(_) => {}
         }
     }
 
-    if !trust_external_compilers_enabled() {
+    if !trusted_opt_in {
         bail!(
             "refusing to execute untrusted external compiler adapter `{}` (args: {:?}): \
              only the built-in `forlica-foundry-adapter` binary in a trusted toolchain directory \

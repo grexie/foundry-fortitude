@@ -81,7 +81,7 @@ pub struct CheatcodeState {
     pub active_prank_tag: Option<[u8; 32]>,
     /// Target contract bound to `active_prank_tag`.
     pub active_prank_tag_target: Option<[u8; 32]>,
-    /// Nullifiers spent during this test run (via `spendNullifier`, shielded mapping nullification, or notes).
+    /// Nullifiers spent during this test run (via `spendNullifier`, `noteset` nullification, or notes).
     pub spent_nullifiers: BTreeSet<[u8; 32]>,
     /// Nullifiers expected to be spent before the test completes.
     pub expected_nullifiers: Vec<[u8; 32]>,

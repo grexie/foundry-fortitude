@@ -39,6 +39,7 @@ pub mod tempo;
 pub mod term;
 pub mod traits;
 pub mod transactions;
+pub mod trust_env;
 mod utils;
 pub mod version;
 pub mod wallet;

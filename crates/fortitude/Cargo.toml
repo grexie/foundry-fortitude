@@ -55,6 +55,9 @@ wasmtime = { version = "50.0.1", features = ["component-model", "async", "cranel
 zeroize = "1.8"
 
 [dev-dependencies]
+foundry-cli = { workspace = true, features = ["fortitude"] }
+foundry-common = { workspace = true, features = ["fortitude"] }
+foundry-config = { workspace = true, features = ["fortitude"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [lints]

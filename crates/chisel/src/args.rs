@@ -129,7 +129,6 @@ pub async fn run_command(args: Chisel) -> Result<()> {
             ))
             .await
         }
-        #[cfg(feature = "fortitude")]
         NetworkVariant::Fortitude => {
             eyre::bail!("Chisel interactive EVM REPL does not support Fortitude WASI Preview 2")
         }

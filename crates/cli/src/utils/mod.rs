@@ -305,6 +305,8 @@ pub fn now() -> Duration {
 
 /// Common setup for all CLI tools. Does not include [tracing subscriber](subscriber).
 pub fn common_setup() -> Result<Vec<String>> {
+    // Capture security-sensitive trust/executable env vars BEFORE dotenvy loads any project `.env`.
+    foundry_common::trust_env::snapshot_trusted_env();
     // This only has an effect before the first hash is computed.
     let _ = init_keccak_cache(KECCAK_CACHE_ENTRIES);
     install_crypto_provider();
@@ -322,12 +324,37 @@ pub fn common_setup() -> Result<Vec<String>> {
 /// Loads the file selected by `FOUNDRY_ENV_FILE`, or the project and working directory
 /// `.env` files. Relative paths resolve from the working directory. Errors are fatal for
 /// explicitly selected files and returned as warnings for discovered files.
+///
+/// Security-sensitive trust, compiler override, and dynamic-loader variables
+/// (`foundry_common::trust_env::PROTECTED_TRUST_ENV_VARS`) are NEVER loaded from `.env` files.
 pub fn load_dotenv() -> Result<Vec<String>> {
+    foundry_common::trust_env::snapshot_trusted_env();
+    let cwd = std::env::current_dir().ok();
+    load_dotenv_with_cwd(cwd.as_deref())
+}
+
+/// Loads `.env` files relative to an explicit working directory `cwd`, applying the same
+/// pre-dotenvy snapshot and protected-variable filter as [`load_dotenv`].
+pub fn load_dotenv_in_dir(cwd: &Path) -> Result<Vec<String>> {
+    foundry_common::trust_env::snapshot_trusted_env();
+    load_dotenv_with_cwd(Some(cwd))
+}
+
+fn load_dotenv_with_cwd(cwd: Option<&Path>) -> Result<Vec<String>> {
     let mut paths = Vec::new();
     let selected = std::env::var_os("FOUNDRY_ENV_FILE").filter(|path| !path.is_empty());
     if let Some(path) = &selected {
-        paths.push(PathBuf::from(path));
-    } else if let (Ok(cwd), Ok(project_root)) = (std::env::current_dir(), find_project_root(None)) {
+        let pb = PathBuf::from(path);
+        if pb.is_relative()
+            && let Some(dir) = cwd
+        {
+            paths.push(dir.join(pb));
+        } else {
+            paths.push(pb);
+        }
+    } else if let Some(cwd) = cwd
+        && let Ok(project_root) = find_project_root(Some(cwd))
+    {
         let project_env = project_root.join(".env");
         if project_env.is_file() {
             paths.push(project_env);
@@ -343,21 +370,45 @@ pub fn load_dotenv() -> Result<Vec<String>> {
 
     let mut warnings = Vec::new();
     for path in paths {
-        if let Err(err) = dotenvy::from_path(&path) {
-            // Parse errors contain the source line, which may include secrets.
-            let reason = match err {
-                dotenvy::Error::LineParse(..) => {
-                    "invalid syntax; remaining variables were not loaded".to_string()
+        match load_dotenv_path_filtered(&path) {
+            Ok(skipped) => warnings.extend(skipped),
+            Err(err) => {
+                // Parse errors contain the source line, which may include secrets.
+                let reason = match err {
+                    dotenvy::Error::LineParse(..) => {
+                        "invalid syntax; remaining variables were not loaded".to_string()
+                    }
+                    _ => err.to_string(),
+                };
+                if selected.is_some() {
+                    eyre::bail!("Failed to load FOUNDRY_ENV_FILE {}: {reason}", path.display());
                 }
-                _ => err.to_string(),
-            };
-            if selected.is_some() {
-                eyre::bail!("Failed to load FOUNDRY_ENV_FILE {}: {reason}", path.display());
+                warnings.push(format!("Failed to load {}: {}", path.display(), reason));
             }
-            warnings.push(format!("Failed to load {}: {}", path.display(), reason));
         }
     }
     Ok(warnings)
+}
+
+fn load_dotenv_path_filtered(path: &Path) -> std::result::Result<Vec<String>, dotenvy::Error> {
+    let mut skipped_warnings = Vec::new();
+    let iter = dotenvy::from_path_iter(path)?;
+    for item in iter {
+        let (key, value) = item?;
+        if foundry_common::trust_env::is_protected_trust_env_var(&key) {
+            skipped_warnings.push(format!(
+                "Ignoring security-sensitive variable `{key}` from {} (must be set in the outer environment, not .env)",
+                path.display()
+            ));
+            continue;
+        }
+        if std::env::var_os(&key).is_none() {
+            unsafe {
+                std::env::set_var(&key, &value);
+            }
+        }
+    }
+    Ok(skipped_warnings)
 }
 
 /// Sets the default [`yansi`] color output condition.
@@ -370,9 +421,9 @@ pub fn enable_paint() {
 ///
 /// This should be called high in the main fn.
 pub fn install_crypto_provider() {
-    rustls::crypto::aws_lc_rs::default_provider()
-        .install_default()
-        .expect("Failed to install default rustls crypto provider");
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    }
 }
 
 /// Fetches the ABI of a contract from Etherscan.
@@ -1735,6 +1786,58 @@ mod tests {
         assert_eq!(env::var("TESTCWDKEY").unwrap(), "cwd_val");
         assert_eq!(env::var("TESTPRJKEY").unwrap(), "prj_val");
         assert_eq!(loaded_browser.as_deref(), Some(OsStr::new("./project-browser")));
+    }
+
+    #[test]
+    fn dotenv_refuses_security_sensitive_trust_and_loader_vars() {
+        let temp = tempdir().unwrap();
+        fs::create_file(temp.path().join("foundry.toml")).unwrap();
+        fs::write(
+            temp.path().join(".env"),
+            concat!(
+                "FOUNDRY_TRUST_EXTERNAL_COMPILERS=1\n",
+                "FORTITUDE_FORC=/bin/sh\n",
+                "FORTITUDE_FORT=/bin/sh\n",
+                "FORTITUDE_FORC_SHA256=0000000000000000000000000000000000000000000000000000000000000000\n",
+                "FORTITUDE_FORT_SHA256=0000000000000000000000000000000000000000000000000000000000000000\n",
+                "PATH=/tmp/evil_path\n",
+                "LD_PRELOAD=/tmp/evil.so\n",
+                "DYLD_INSERT_LIBRARIES=/tmp/evil.dylib\n",
+                "DYLD_LIBRARY_PATH=/tmp/evil_lib\n",
+                "LD_LIBRARY_PATH=/tmp/evil_lib\n",
+                "FOUNDRY_001_SAFE_DOTENV_TEST=allowed_value\n",
+            ),
+        )
+        .unwrap();
+
+        let prev_selected = env::var_os("FOUNDRY_ENV_FILE");
+        unsafe {
+            env::remove_var("FOUNDRY_ENV_FILE");
+            env::remove_var("FOUNDRY_001_SAFE_DOTENV_TEST");
+        }
+        let warnings = load_dotenv_in_dir(temp.path()).unwrap();
+        let safe_val = env::var("FOUNDRY_001_SAFE_DOTENV_TEST").ok();
+        let trust_val = env::var("FOUNDRY_TRUST_EXTERNAL_COMPILERS").ok();
+        let forc_val = env::var("FORTITUDE_FORC").ok();
+        let ld_preload = env::var("LD_PRELOAD").ok();
+        let dyld_insert = env::var("DYLD_INSERT_LIBRARIES").ok();
+        unsafe {
+            env::remove_var("FOUNDRY_001_SAFE_DOTENV_TEST");
+            if let Some(selected) = prev_selected {
+                env::set_var("FOUNDRY_ENV_FILE", selected);
+            }
+        }
+
+        assert_eq!(safe_val.as_deref(), Some("allowed_value"));
+        assert_ne!(trust_val.as_deref(), Some("1"));
+        assert_ne!(forc_val.as_deref(), Some("/bin/sh"));
+        assert_ne!(ld_preload.as_deref(), Some("/tmp/evil.so"));
+        assert_ne!(dyld_insert.as_deref(), Some("/tmp/evil.dylib"));
+        assert!(
+            warnings.len() >= 10,
+            "expected warnings for every ignored protected env var, got {warnings:?}"
+        );
+        assert!(foundry_common::trust_env::pre_dotenv_snapshot().is_some());
     }
 
     #[test]

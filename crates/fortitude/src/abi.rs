@@ -11,7 +11,7 @@
 //! - `bytes` / `string`: `u16` little-endian byte length prefix followed by raw bytes
 //! - `T[]`: `u16` little-endian element count followed by tightly packed FIP-4 elements
 //! - `T[N]`: `N` tightly packed FIP-4 elements
-//! - Trailing `zkProof` parameter on `shielded external` functions: `u32` little-endian length prefix
+//! - Trailing `zkProof` parameter on `external shielded` functions: `u32` little-endian length prefix
 
 use crate::address::FortAddress;
 use alloy_json_abi::{Constructor, Event, EventParam, Function, JsonAbi, Param, StateMutability};

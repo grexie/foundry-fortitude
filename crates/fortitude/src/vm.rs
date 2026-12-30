@@ -3763,6 +3763,74 @@ fn register_host_interfaces(linker: &mut Linker<StoreData>) -> wasmtime::Result<
                 }
             },
         )?;
+        inst.func_wrap(
+            "cancel-deferred",
+            |mut store, (defer_id_bytes,): (Vec<u8>,)| -> wasmtime::Result<(std::result::Result<bool, String>,)> {
+                consume_host_fuel(
+                    &mut store,
+                    5_000u64.saturating_add(host_copy_fuel(defer_id_bytes.len())),
+                )?;
+                let parent = store.data().frame.clone();
+                if parent.is_static {
+                    return Err(wasmtime::Error::msg(
+                        "read-only write violation: cancel-deferred forbidden in static/guard context",
+                    ));
+                }
+                if defer_id_bytes.len() != 32 {
+                    return Ok((Err(format!(
+                        "FIP-117: cancel-deferred expects 32-byte defer_id, got {} bytes",
+                        defer_id_bytes.len()
+                    )),));
+                }
+                let mut id = [0u8; 32];
+                id.copy_from_slice(&defer_id_bytes);
+                if id == [0u8; 32] {
+                    return Ok((Ok(false),));
+                }
+                let eff = parent.contract_address;
+                let world = store.data().world.clone();
+                let mut w = world.lock().unwrap();
+                let found_key = w
+                    .deferred_executions
+                    .iter()
+                    .find(|(_, e)| e.defer_id == id)
+                    .map(|(&k, e)| (k, e.effective_contract, e.prepaid_fort));
+                let Some((key, owner, prepaid)) = found_key else {
+                    return Ok((Ok(false),));
+                };
+                if owner != eff {
+                    return Ok((Ok(false),));
+                }
+                w.deferred_executions.remove(&key);
+                w.deferred_escrow_total = w.deferred_escrow_total.saturating_sub(prepaid);
+                Ok((Ok(true),))
+            },
+        )?;
+        inst.func_wrap(
+            "is-deferred-pending",
+            |mut store, (defer_id_bytes,): (Vec<u8>,)| -> wasmtime::Result<(bool,)> {
+                consume_host_fuel(
+                    &mut store,
+                    1_500u64.saturating_add(host_copy_fuel(defer_id_bytes.len())),
+                )?;
+                if defer_id_bytes.len() != 32 {
+                    return Ok((false,));
+                }
+                let mut id = [0u8; 32];
+                id.copy_from_slice(&defer_id_bytes);
+                if id == [0u8; 32] {
+                    return Ok((false,));
+                }
+                let eff = store.data().frame.contract_address;
+                let world = store.data().world.clone();
+                let w = world.lock().unwrap();
+                let pending = w
+                    .deferred_executions
+                    .values()
+                    .any(|e| e.defer_id == id && e.effective_contract == eff);
+                Ok((pending,))
+            },
+        )?;
         inst.func_wrap_async(
             "deferred",
             |store,
@@ -3837,6 +3905,11 @@ async fn exec_deferred_vm(
 
     // Case 1: Inline execution (`timestamp <= block.timestamp`)
     if timestamp <= now_ms {
+        if gas_limit > 0 && !(MIN_DEFERRED_GAS_LIMIT..=MAX_DEFERRED_GAS_LIMIT).contains(&gas_limit) {
+            return Ok((Err(format!(
+                "FIP-117: deferred gas_limit ({gas_limit}) outside [{MIN_DEFERRED_GAS_LIMIT}, {MAX_DEFERRED_GAS_LIMIT}]"
+            )),));
+        }
         consume_host_fuel(&mut store, FUEL_DEFERRED_INLINE_DISPATCH)?;
         if deferred_ctx.deferred_inline_depth >= MAX_DEFERRED_INLINE_DEPTH {
             return Ok((Err(format!(
@@ -3849,7 +3922,14 @@ async fn exec_deferred_vm(
             )),));
         }
         let eff = parent.contract_address;
-        let mut remaining_fuel = store.get_fuel().unwrap_or(0);
+        let outer_remaining_fuel = store.get_fuel().unwrap_or(0);
+        let capped_by_gas_limit = gas_limit > 0 && gas_limit < outer_remaining_fuel;
+        let inline_budget = if gas_limit > 0 {
+            outer_remaining_fuel.min(gas_limit)
+        } else {
+            outer_remaining_fuel
+        };
+        let mut remaining_fuel = inline_budget;
         let mut total_child_fuel = 0u64;
 
         if let Some(g_op) = guard_opcode {
@@ -3901,6 +3981,12 @@ async fn exec_deferred_vm(
             total_child_fuel = total_child_fuel.saturating_add(g_fuel);
             remaining_fuel = remaining_fuel.saturating_sub(g_fuel);
             if g_res.out_of_fuel || g_copy_oof {
+                if capped_by_gas_limit {
+                    consume_host_fuel(&mut store, total_child_fuel.min(inline_budget))?;
+                    return Ok((Err(format!(
+                        "FIP-117: inline deferred execution out of fuel (gas_limit {gas_limit})"
+                    )),));
+                }
                 let rem = store.get_fuel().unwrap_or(0);
                 let _ = consume_host_fuel(&mut store, rem.saturating_add(1));
                 return Err(wasmtime::Error::from(Trap::OutOfFuel));
@@ -3911,6 +3997,12 @@ async fn exec_deferred_vm(
                 return Ok((Ok(Vec::new()),));
             }
             if remaining_fuel == 0 {
+                if capped_by_gas_limit {
+                    consume_host_fuel(&mut store, total_child_fuel.min(inline_budget))?;
+                    return Ok((Err(format!(
+                        "FIP-117: inline deferred execution out of fuel (gas_limit {gas_limit})"
+                    )),));
+                }
                 let rem = store.get_fuel().unwrap_or(0);
                 let _ = consume_host_fuel(&mut store, rem.saturating_add(1));
                 return Err(wasmtime::Error::from(Trap::OutOfFuel));
@@ -3961,6 +4053,12 @@ async fn exec_deferred_vm(
         let b_copy_oof = b_fuel > remaining_fuel;
         total_child_fuel = total_child_fuel.saturating_add(b_fuel);
         if b_res.out_of_fuel || b_copy_oof {
+            if capped_by_gas_limit {
+                consume_host_fuel(&mut store, total_child_fuel.min(inline_budget))?;
+                return Ok((Err(format!(
+                    "FIP-117: inline deferred execution out of fuel (gas_limit {gas_limit})"
+                )),));
+            }
             let rem = store.get_fuel().unwrap_or(0);
             let _ = consume_host_fuel(&mut store, rem.saturating_add(1));
             return Err(wasmtime::Error::from(Trap::OutOfFuel));

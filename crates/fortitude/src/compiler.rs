@@ -10,10 +10,177 @@ use sha2::{Digest as Sha2Digest, Sha256};
 use sha3::Sha3_256;
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ffi::OsString,
     fs,
     path::{Component, Path, PathBuf},
     process::Command,
+    sync::OnceLock,
 };
+
+/// Minimum supported `forc` SemVer (`0.8.7`) enforced unless explicitly overridden via
+/// `FORTITUDE_ALLOW_UNSUPPORTED_FORC=1` in the outer environment (`FOUNDRY-001`).
+pub const MIN_FORC_VERSION: (u64, u64, u64) = (0, 8, 7);
+
+/// Canonical list of security-sensitive trust, executable override, and dynamic-loader
+/// environment variables that `.env` files MUST NEVER set (`FOUNDRY-001`).
+pub const PROTECTED_TRUST_ENV_VARS: &[&str] = &[
+    "FOUNDRY_TRUST_EXTERNAL_COMPILERS",
+    "FORTITUDE_FORC",
+    "FORTITUDE_FORT",
+    "FORTITUDE_FORC_SHA256",
+    "FORTITUDE_FORT_SHA256",
+    "FORTITUDE_ALLOW_UNSUPPORTED_FORC",
+    "PATH",
+    "LD_PRELOAD",
+    "LD_AUDIT",
+    "DYLD_INSERT_LIBRARIES",
+    "DYLD_LIBRARY_PATH",
+    "DYLD_FALLBACK_LIBRARY_PATH",
+    "DYLD_FRAMEWORK_PATH",
+    "LD_LIBRARY_PATH",
+];
+
+/// Dangerous loader and override environment variables scrubbed from spawned `forc` / `fort`
+/// child processes (`FOUNDRY-001`).
+pub const SCRUBBED_CHILD_ENV_VARS: &[&str] = &[
+    "LD_PRELOAD",
+    "DYLD_INSERT_LIBRARIES",
+    "DYLD_LIBRARY_PATH",
+    "DYLD_FALLBACK_LIBRARY_PATH",
+    "DYLD_FRAMEWORK_PATH",
+    "LD_LIBRARY_PATH",
+    "LD_AUDIT",
+    "FORTITUDE_FORC",
+    "FORTITUDE_FORT",
+    "FORTITUDE_FORC_SHA256",
+    "FORTITUDE_FORT_SHA256",
+    "FORTITUDE_ALLOW_UNSUPPORTED_FORC",
+    "FOUNDRY_TRUST_EXTERNAL_COMPILERS",
+];
+
+/// Returns `true` if `key` is a protected trust, executable override, or loader variable.
+pub fn is_protected_trust_env_var(key: &str) -> bool {
+    let trimmed = key.trim();
+    PROTECTED_TRUST_ENV_VARS.iter().any(|&protected| trimmed.eq_ignore_ascii_case(protected))
+}
+
+/// Immutable snapshot of the outer process environment for [`PROTECTED_TRUST_ENV_VARS`]
+/// captured before `dotenvy` loads any project `.env` file.
+#[derive(Debug, Clone)]
+pub struct TrustEnvSnapshot {
+    values: BTreeMap<&'static str, Option<OsString>>,
+}
+
+impl TrustEnvSnapshot {
+    /// Captures the current process environment for all [`PROTECTED_TRUST_ENV_VARS`].
+    pub fn capture() -> Self {
+        let values = PROTECTED_TRUST_ENV_VARS
+            .iter()
+            .map(|&key| (key, std::env::var_os(key)))
+            .collect();
+        Self { values }
+    }
+
+    /// Builds a snapshot from explicit key-value pairs (for deterministic testing).
+    pub fn from_pairs<'a>(pairs: impl IntoIterator<Item = (&'a str, Option<OsString>)>) -> Self {
+        let mut values: BTreeMap<&'static str, Option<OsString>> =
+            PROTECTED_TRUST_ENV_VARS.iter().map(|&key| (key, None)).collect();
+        for (key, val) in pairs {
+            if let Some(&canonical) =
+                PROTECTED_TRUST_ENV_VARS.iter().find(|&&k| key.eq_ignore_ascii_case(k))
+            {
+                values.insert(canonical, val);
+            }
+        }
+        Self { values }
+    }
+
+    /// Returns the snapshotted value for a protected key, or falls back to `std::env::var_os`
+    /// for non-protected keys.
+    pub fn var_os(&self, key: &str) -> Option<OsString> {
+        if let Some(&canonical) =
+            PROTECTED_TRUST_ENV_VARS.iter().find(|&&k| key.eq_ignore_ascii_case(k))
+        {
+            return self.values.get(canonical).cloned().flatten();
+        }
+        std::env::var_os(key)
+    }
+
+    pub fn var(&self, key: &str) -> Option<String> {
+        self.var_os(key).and_then(|v| v.into_string().ok())
+    }
+}
+
+static PRE_DOTENV_SNAPSHOT: OnceLock<TrustEnvSnapshot> = OnceLock::new();
+
+/// Captures the outer process environment for all [`PROTECTED_TRUST_ENV_VARS`] before `dotenvy`
+/// loads any `.env` file. Safe to call multiple times (first capture wins).
+pub fn snapshot_trusted_env() -> &'static TrustEnvSnapshot {
+    PRE_DOTENV_SNAPSHOT.get_or_init(TrustEnvSnapshot::capture)
+}
+
+/// Reads a security-sensitive variable from the pre-dotenvy snapshot if initialized, otherwise
+/// from the current process environment.
+pub fn trusted_env_var_os(key: &str) -> Option<OsString> {
+    if let Some(snapshot) = PRE_DOTENV_SNAPSHOT.get() {
+        return snapshot.var_os(key);
+    }
+    std::env::var_os(key)
+}
+
+/// Reads a security-sensitive UTF-8 variable from the pre-dotenvy snapshot if initialized.
+pub fn trusted_env_var(key: &str) -> Option<String> {
+    trusted_env_var_os(key).and_then(|v| v.into_string().ok())
+}
+
+/// Builds a [`Command`] for invoking `forc` with a clean environment (`env_clear()` + safe
+/// baseline variables + pre-dotenvy `PATH`), ensuring dangerous loader/override variables
+/// (`LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`, `DYLD_LIBRARY_PATH`, `LD_LIBRARY_PATH`,
+/// `FORTITUDE_FORC`, `FOUNDRY_TRUST_EXTERNAL_COMPILERS`) and project `.env` entries are never
+/// inherited by `forc`.
+pub fn build_scrubbed_forc_command(forc: &Path) -> Command {
+    let mut cmd = Command::new(forc);
+    cmd.env_clear();
+    if let Some(path) = trusted_env_var_os("PATH") {
+        cmd.env("PATH", path);
+    }
+    for key in [
+        "HOME",
+        "USER",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "TERM",
+        "NO_COLOR",
+        "LANG",
+        "LC_ALL",
+        "RUST_BACKTRACE",
+        "RUST_LOG",
+        "SYSTEMROOT",
+        "WINDIR",
+    ] {
+        if let Some(val) = std::env::var_os(key) {
+            cmd.env(key, val);
+        }
+    }
+    cmd
+}
+
+/// Scrubs dangerous dynamic-loader and compiler/trust override environment variables from a
+/// `fort` child [`Command`] and pins `PATH` to the pre-dotenvy outer environment.
+pub fn scrub_fort_command_env(cmd: &mut Command) {
+    for key in SCRUBBED_CHILD_ENV_VARS {
+        cmd.env_remove(key);
+    }
+    match trusted_env_var_os("PATH") {
+        Some(path) => {
+            cmd.env("PATH", path);
+        }
+        None => {
+            cmd.env_remove("PATH");
+        }
+    }
+}
 
 /// Build settings passed to `forc` (from `foundry.toml` or CLI).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -156,20 +323,36 @@ pub fn sha256_file(path: &Path) -> Result<String> {
     Ok(hex::encode(Sha256::digest(&bytes)))
 }
 
-/// Computes SHA-256 of `forc` and verifies it matches `expected_sha256` if pinned.
+fn verify_sha256_pin(binary: &Path, actual: &str, expected: &str, label: &str) -> Result<()> {
+    let clean = expected
+        .trim()
+        .strip_prefix("0x")
+        .or_else(|| expected.trim().strip_prefix("0X"))
+        .unwrap_or(expected.trim());
+    if clean.len() != 64 || !clean.chars().all(|c| c.is_ascii_hexdigit()) {
+        bail!("invalid `{label}` pin `{expected}`: expected 64 hex characters");
+    }
+    if !actual.eq_ignore_ascii_case(clean) {
+        bail!(
+            "binary SHA-256 pin mismatch ({label}) for `{}`:\n  expected: {clean}\n  actual:   {actual}",
+            binary.display()
+        );
+    }
+    Ok(())
+}
+
+/// Computes SHA-256 of `forc` and verifies it matches BOTH any outer-environment
+/// `FORTITUDE_FORC_SHA256` pin AND `expected_sha256` (from `foundry.toml`) if set.
 pub fn verify_compiler_sha256(forc: &Path, expected_sha256: Option<&str>) -> Result<String> {
     let actual = sha256_file(forc)?;
+    if let Some(env_pin) = trusted_env_var("FORTITUDE_FORC_SHA256")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        verify_sha256_pin(forc, &actual, &env_pin, "FORTITUDE_FORC_SHA256")?;
+    }
     if let Some(exp) = expected_sha256.map(str::trim).filter(|s| !s.is_empty()) {
-        let clean = exp.strip_prefix("0x").or_else(|| exp.strip_prefix("0X")).unwrap_or(exp);
-        if clean.len() != 64 || !clean.chars().all(|c| c.is_ascii_hexdigit()) {
-            bail!("invalid `compiler_sha256` pin `{exp}`: expected 64 hex characters");
-        }
-        if !actual.eq_ignore_ascii_case(clean) {
-            bail!(
-                "forc binary SHA-256 pin mismatch for `{}`:\n  expected: {clean}\n  actual:   {actual}",
-                forc.display()
-            );
-        }
+        verify_sha256_pin(forc, &actual, exp, "compiler_sha256")?;
     }
     Ok(actual)
 }
@@ -258,118 +441,171 @@ fn validate_configured_bare_binary(configured: Option<&str>, expected: &str) -> 
 }
 
 /// Resolves the `forc` executable safely without ever executing project-relative or arbitrary
-/// binaries configured in untrusted `foundry.toml` files.
+/// binaries configured in untrusted `foundry.toml` or `.env` files.
 pub fn resolve_forc_binary(project_root: &Path, configured: Option<&str>) -> Result<PathBuf> {
+    resolve_forc_binary_with_snapshot(project_root, configured, None)
+}
+
+/// Resolves the `forc` executable against an explicit pre-dotenvy [`TrustEnvSnapshot`].
+pub fn resolve_forc_binary_with_snapshot(
+    project_root: &Path,
+    configured: Option<&str>,
+    snapshot: Option<&TrustEnvSnapshot>,
+) -> Result<PathBuf> {
     validate_configured_bare_binary(configured, "forc")?;
 
-    if let Ok(env_forc) = std::env::var("FORTITUDE_FORC") {
-        let trimmed = env_forc.trim();
-        if !trimmed.is_empty() {
-            let p = PathBuf::from(trimmed);
-            if p.is_file() {
-                return ensure_not_inside_project_root(&p, project_root, "forc");
-            }
+    let get_var = |key: &str| match snapshot {
+        Some(snap) => snap.var(key),
+        None => trusted_env_var(key),
+    };
+    let get_var_os = |key: &str| match snapshot {
+        Some(snap) => snap.var_os(key),
+        None => trusted_env_var_os(key),
+    };
+
+    let resolved = if let Some(env_forc) = get_var("FORTITUDE_FORC")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        let p = PathBuf::from(&env_forc);
+        if p.is_file() {
+            ensure_not_inside_project_root(&p, project_root, "forc")?
+        } else {
             bail!("`FORTITUDE_FORC` points to a non-existent file: `{}`", p.display());
         }
-    }
-
-    // Sibling of current executable (e.g. `forge` or `forlica-foundry-adapter` installed alongside `forc`).
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
+    } else if let Some(safe) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|d| d.join("forc")))
+        .filter(|sibling| sibling.is_file())
+        .and_then(|sibling| ensure_not_inside_project_root(&sibling, project_root, "forc").ok())
     {
-        let sibling = dir.join("forc");
-        if sibling.is_file()
-            && let Ok(safe) = ensure_not_inside_project_root(&sibling, project_root, "forc")
-        {
-            return Ok(safe);
+        safe
+    } else if let Some(found) = search_path_for_binary_in("forc", project_root, get_var_os("PATH"))
+    {
+        found
+    } else {
+        // Well-known system & user toolchain install locations (never project-relative or hardcoded source trees).
+        let mut candidates: Vec<PathBuf> = vec![
+            PathBuf::from("/usr/local/bin/forc"),
+            PathBuf::from("/opt/homebrew/bin/forc"),
+            PathBuf::from("/usr/bin/forc"),
+        ];
+        if let Some(home) = std::env::var_os("HOME").or_else(|| infer_home_dir(project_root)) {
+            let h = PathBuf::from(home);
+            candidates.push(h.join(".fortitude/bin/forc"));
+            candidates.push(h.join(".foundry/bin/forc"));
+            candidates.push(h.join(".cargo/bin/forc"));
         }
-    }
 
-    if let Some(found) = search_path_for_binary("forc", project_root) {
-        return Ok(found);
-    }
-
-    // Well-known system & user toolchain install locations (never project-relative or hardcoded source trees).
-    let mut candidates: Vec<PathBuf> = vec![
-        PathBuf::from("/usr/local/bin/forc"),
-        PathBuf::from("/opt/homebrew/bin/forc"),
-        PathBuf::from("/usr/bin/forc"),
-    ];
-    if let Some(home) = std::env::var_os("HOME").or_else(|| infer_home_dir(project_root)) {
-        let h = PathBuf::from(home);
-        candidates.push(h.join(".fortitude/bin/forc"));
-        candidates.push(h.join(".foundry/bin/forc"));
-        candidates.push(h.join(".cargo/bin/forc"));
-    }
-
-    for cand in candidates {
-        if cand.is_file()
-            && let Ok(safe) = ensure_not_inside_project_root(&cand, project_root, "forc")
-        {
-            return Ok(safe);
+        let mut found_cand = None;
+        for cand in candidates {
+            if cand.is_file()
+                && let Ok(safe) = ensure_not_inside_project_root(&cand, project_root, "forc")
+            {
+                found_cand = Some(safe);
+                break;
+            }
         }
+        found_cand.ok_or_else(|| {
+            eyre::eyre!(
+                "could not locate `forc` compiler binary. Install Fortitude v0.8.9+, place `forc` on PATH, \
+                 or set `FORTITUDE_FORC=/path/to/forc` in your environment"
+            )
+        })?
+    };
+
+    if let Some(env_pin) = get_var("FORTITUDE_FORC_SHA256")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        let actual = sha256_file(&resolved)?;
+        verify_sha256_pin(&resolved, &actual, &env_pin, "FORTITUDE_FORC_SHA256")?;
     }
 
-    bail!(
-        "could not locate `forc` compiler binary. Install Fortitude v0.8.8+, place `forc` on PATH, \
-         or set `FORTITUDE_FORC=/path/to/forc` in your environment"
-    )
+    Ok(resolved)
 }
 
 /// Resolves the `fort` CLI binary using the same strict non-project-local strategy as
 /// [`resolve_forc_binary`].
 pub fn resolve_fort_binary(project_root: &Path, configured: Option<&str>) -> Result<PathBuf> {
+    resolve_fort_binary_with_snapshot(project_root, configured, None)
+}
+
+/// Resolves the `fort` CLI binary against an explicit pre-dotenvy [`TrustEnvSnapshot`].
+pub fn resolve_fort_binary_with_snapshot(
+    project_root: &Path,
+    configured: Option<&str>,
+    snapshot: Option<&TrustEnvSnapshot>,
+) -> Result<PathBuf> {
     validate_configured_bare_binary(configured, "fort")?;
 
-    if let Ok(env_fort) = std::env::var("FORTITUDE_FORT") {
-        let trimmed = env_fort.trim();
-        if !trimmed.is_empty() {
-            let p = PathBuf::from(trimmed);
-            if p.is_file() {
-                return ensure_not_inside_project_root(&p, project_root, "fort");
-            }
+    let get_var = |key: &str| match snapshot {
+        Some(snap) => snap.var(key),
+        None => trusted_env_var(key),
+    };
+    let get_var_os = |key: &str| match snapshot {
+        Some(snap) => snap.var_os(key),
+        None => trusted_env_var_os(key),
+    };
+
+    let resolved = if let Some(env_fort) = get_var("FORTITUDE_FORT")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        let p = PathBuf::from(&env_fort);
+        if p.is_file() {
+            ensure_not_inside_project_root(&p, project_root, "fort")?
+        } else {
             bail!("`FORTITUDE_FORT` points to a non-existent file: `{}`", p.display());
         }
-    }
-
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
+    } else if let Some(safe) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|d| d.join("fort")))
+        .filter(|sibling| sibling.is_file())
+        .and_then(|sibling| ensure_not_inside_project_root(&sibling, project_root, "fort").ok())
     {
-        let sibling = dir.join("fort");
-        if sibling.is_file()
-            && let Ok(safe) = ensure_not_inside_project_root(&sibling, project_root, "fort")
-        {
-            return Ok(safe);
+        safe
+    } else if let Some(found) = search_path_for_binary_in("fort", project_root, get_var_os("PATH"))
+    {
+        found
+    } else {
+        let mut candidates = vec![
+            PathBuf::from("/usr/local/bin/fort"),
+            PathBuf::from("/opt/homebrew/bin/fort"),
+            PathBuf::from("/usr/bin/fort"),
+        ];
+        if let Some(home) = std::env::var_os("HOME").or_else(|| infer_home_dir(project_root)) {
+            let h = PathBuf::from(home);
+            candidates.push(h.join(".fortitude/bin/fort"));
+            candidates.push(h.join(".foundry/bin/fort"));
+            candidates.push(h.join(".cargo/bin/fort"));
         }
-    }
 
-    if let Some(found) = search_path_for_binary("fort", project_root) {
-        return Ok(found);
-    }
-
-    let mut candidates = vec![
-        PathBuf::from("/usr/local/bin/fort"),
-        PathBuf::from("/opt/homebrew/bin/fort"),
-        PathBuf::from("/usr/bin/fort"),
-    ];
-    if let Some(home) = std::env::var_os("HOME").or_else(|| infer_home_dir(project_root)) {
-        let h = PathBuf::from(home);
-        candidates.push(h.join(".fortitude/bin/fort"));
-        candidates.push(h.join(".foundry/bin/fort"));
-        candidates.push(h.join(".cargo/bin/fort"));
-    }
-
-    for cand in candidates {
-        if cand.is_file()
-            && let Ok(safe) = ensure_not_inside_project_root(&cand, project_root, "fort")
-        {
-            return Ok(safe);
+        let mut found_cand = None;
+        for cand in candidates {
+            if cand.is_file()
+                && let Ok(safe) = ensure_not_inside_project_root(&cand, project_root, "fort")
+            {
+                found_cand = Some(safe);
+                break;
+            }
         }
+        found_cand.ok_or_else(|| {
+            eyre::eyre!(
+                "could not locate `fort` CLI binary. Install Fortitude v0.8.9+ or set `FORTITUDE_FORT=/path/to/fort`"
+            )
+        })?
+    };
+
+    if let Some(env_pin) = get_var("FORTITUDE_FORT_SHA256")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        let actual = sha256_file(&resolved)?;
+        verify_sha256_pin(&resolved, &actual, &env_pin, "FORTITUDE_FORT_SHA256")?;
     }
 
-    bail!(
-        "could not locate `fort` CLI binary. Install Fortitude v0.8.8+ or set `FORTITUDE_FORT=/path/to/fort`"
-    )
+    Ok(resolved)
 }
 
 fn infer_home_dir(path: &Path) -> Option<std::ffi::OsString> {
@@ -403,7 +639,15 @@ fn infer_home_dir(path: &Path) -> Option<std::ffi::OsString> {
 }
 
 fn search_path_for_binary(name: &str, project_root: &Path) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
+    search_path_for_binary_in(name, project_root, trusted_env_var_os("PATH"))
+}
+
+fn search_path_for_binary_in(
+    name: &str,
+    project_root: &Path,
+    path_var: Option<OsString>,
+) -> Option<PathBuf> {
+    let path_var = path_var?;
     let canon_root = fs::canonicalize(project_root).ok()?;
     for dir in std::env::split_paths(&path_var) {
         if dir.as_os_str().is_empty() || !dir.is_absolute() {
@@ -422,10 +666,12 @@ fn search_path_for_binary(name: &str, project_root: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Queries `forc --version` and parses a strict SemVer version string (e.g. `"0.8.4"`).
-/// Fails closed if `forc --version` output does not contain a valid SemVer token.
+/// Queries `forc --version` with a scrubbed child environment, verifies the binary identifies
+/// itself as `forc`, parses a strict SemVer version string (e.g. `"0.8.8"`), and enforces the
+/// minimum supported version (`>= 0.8.7`) unless `FORTITUDE_ALLOW_UNSUPPORTED_FORC=1` is set in
+/// the outer environment.
 pub fn query_forc_version(forc: &Path) -> Result<String> {
-    let out = Command::new(forc)
+    let out = build_scrubbed_forc_command(forc)
         .arg("--version")
         .output()
         .wrap_err_with(|| format!("failed to run `{} --version`", forc.display()))?;
@@ -437,9 +683,45 @@ pub fn query_forc_version(forc: &Path) -> Result<String> {
         );
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
-    for tok in stdout.split_whitespace().rev() {
+    verify_forc_version_output(&stdout)
+}
+
+/// Parses and validates `forc --version` stdout: requires a `forc` program banner, strict SemVer,
+/// and version `>= MIN_FORC_VERSION` (`0.8.7`) unless explicitly overridden in the outer env.
+pub fn verify_forc_version_output(stdout: &str) -> Result<String> {
+    let first_line = stdout.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+    let mut tokens = first_line.split_whitespace();
+    let Some(prog) = tokens.next() else {
+        bail!("`forc --version` returned empty output");
+    };
+    let prog_name = Path::new(prog)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(prog);
+    if !(prog_name.eq_ignore_ascii_case("forc") || prog_name.eq_ignore_ascii_case("forc.exe")) {
+        bail!(
+            "`forc --version` returned unexpected program banner `{first_line}` (expected `forc <semver>`)"
+        );
+    }
+    for tok in tokens {
         let cleaned = tok.trim_start_matches('v').trim_end_matches([',', ';', ')']);
-        if is_semver_like(cleaned) {
+        if let Some((major, minor, patch, has_prerelease)) = parse_semver_core(cleaned) {
+            let allow_unsupported = trusted_env_var("FORTITUDE_ALLOW_UNSUPPORTED_FORC")
+                .is_some_and(|v| {
+                    matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+                });
+            let below_min = (major, minor, patch) < MIN_FORC_VERSION
+                || ((major, minor, patch) == MIN_FORC_VERSION && has_prerelease);
+            if below_min && !allow_unsupported {
+                bail!(
+                    "`forc` version `{cleaned}` is below minimum required version {}.{}.{} \
+                     (upgrade Fortitude toolchain or set `FORTITUDE_ALLOW_UNSUPPORTED_FORC=1` \
+                     in the outer environment)",
+                    MIN_FORC_VERSION.0,
+                    MIN_FORC_VERSION.1,
+                    MIN_FORC_VERSION.2
+                );
+            }
             return Ok(cleaned.to_string());
         }
     }
@@ -449,19 +731,37 @@ pub fn query_forc_version(forc: &Path) -> Result<String> {
     )
 }
 
-fn is_semver_like(s: &str) -> bool {
-    let core = s.split(['-', '+']).next().unwrap_or("");
+fn parse_semver_core(s: &str) -> Option<(u64, u64, u64, bool)> {
+    let without_build = s.split('+').next()?;
+    let (core, has_prerelease) = match without_build.split_once('-') {
+        Some((c, pre)) => {
+            if pre.is_empty() {
+                return None;
+            }
+            (c, true)
+        }
+        None => (without_build, false),
+    };
     let mut parts = core.split('.');
-    let Some(major) = parts.next() else { return false };
-    let Some(minor) = parts.next() else { return false };
-    let Some(patch) = parts.next() else { return false };
-    parts.next().is_none()
-        && !major.is_empty()
-        && !minor.is_empty()
-        && !patch.is_empty()
-        && major.bytes().all(|b| b.is_ascii_digit())
-        && minor.bytes().all(|b| b.is_ascii_digit())
-        && patch.bytes().all(|b| b.is_ascii_digit())
+    let major_s = parts.next()?;
+    let minor_s = parts.next()?;
+    let patch_s = parts.next()?;
+    if parts.next().is_some()
+        || major_s.is_empty()
+        || minor_s.is_empty()
+        || patch_s.is_empty()
+        || !major_s.bytes().all(|b| b.is_ascii_digit())
+        || !minor_s.bytes().all(|b| b.is_ascii_digit())
+        || !patch_s.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    Some((
+        major_s.parse().ok()?,
+        minor_s.parse().ok()?,
+        patch_s.parse().ok()?,
+        has_prerelease,
+    ))
 }
 
 /// Discovers `.for` source files recursively under `root` (skipping hidden/out/cache/target dirs,
@@ -1060,7 +1360,7 @@ pub fn compile_forlica_file(
         let layout_path = tmp.path().join(format!("{contract_name}.layout.json"));
         let circuits_path = tmp.path().join(format!("{contract_name}.circuits.json"));
 
-        let mut cmd = Command::new(&forc);
+        let mut cmd = build_scrubbed_forc_command(&forc);
         cmd.arg("build")
             .arg("--contract")
             .arg(&contract_name)

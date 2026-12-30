@@ -8,7 +8,8 @@ use crate::{
     abi::{ParsedSignature, decode_returns, encode_args, encode_call},
     address::FortAddress,
     compiler::{
-        CompiledForlicaContract, resolve_fort_binary, validate_contract_name, validate_storage_mode,
+        CompiledForlicaContract, resolve_fort_binary, scrub_fort_command_env,
+        validate_contract_name, validate_storage_mode,
     },
     resolve_rpc_url,
 };
@@ -375,21 +376,119 @@ pub fn resolve_wallet_path(project_root: &Path, wallet: &str) -> PathBuf {
     direct
 }
 
-/// Discovers a spendable note `leaf_index` via `fort scan --wallet <wallet> --rpc <rpc>` when
+/// Constructs validated CLI arguments for `fort scan` matching `fort-cli`'s exact clap parser,
+/// always passing `--chain-id <chain_id>` and `--check-spent` so spent notes are excluded
+/// (`FOUNDRY-002`).
+pub fn build_fort_scan_args(
+    wallet_path: &Path,
+    rpc_url: &str,
+    chain_id: u64,
+) -> Result<Vec<String>> {
+    let validated_rpc = validate_rpc_url(rpc_url)?;
+    if chain_id == 0 {
+        bail!("invalid chain_id `0` for `fort scan`");
+    }
+    Ok(vec![
+        "scan".to_string(),
+        "--wallet".to_string(),
+        sanitize_cli_path(wallet_path),
+        "--rpc".to_string(),
+        validated_rpc,
+        "--chain-id".to_string(),
+        chain_id.to_string(),
+        "--check-spent".to_string(),
+    ])
+}
+
+/// Parses `fort scan --check-spent` output (structured JSON if emitted, or canonical
+/// `leaf=<u64> value=<u128> cm=<hex> spent=<bool>` lines) and selects the largest **explicitly
+/// unspent** (`spent=false`) note with value `>= min_value`.
+///
+/// Fails closed: notes marked `spent=true` or lacking an explicit `spent=false` indicator are
+/// never selected (`FOUNDRY-002`).
+pub fn parse_spendable_leaf_index(stdout: &str, min_value: u128) -> Option<u64> {
+    let trimmed = stdout.trim();
+    if (trimmed.starts_with('{') || trimmed.starts_with('['))
+        && let Ok(val) = serde_json::from_str::<Value>(trimmed)
+    {
+        let arr_opt = val
+            .as_array()
+            .or_else(|| val.get("notes").and_then(|v| v.as_array()));
+        if let Some(notes) = arr_opt {
+            let mut best: Option<(u64, u128)> = None;
+            for note in notes {
+                let Some(spent) = note.get("spent").and_then(|v| v.as_bool()) else {
+                    continue;
+                };
+                if spent {
+                    continue;
+                }
+                let leaf = note
+                    .get("leaf_index")
+                    .or_else(|| note.get("leaf"))
+                    .and_then(|v| v.as_u64());
+                let amount = note.get("value").and_then(|v| {
+                    v.as_u64()
+                        .map(u128::from)
+                        .or_else(|| v.as_str().and_then(|s| s.parse::<u128>().ok()))
+                });
+                if let (Some(leaf), Some(val)) = (leaf, amount)
+                    && val >= min_value
+                    && best.is_none_or(|(_, best_val)| val > best_val)
+                {
+                    best = Some((leaf, val));
+                }
+            }
+            return best.map(|(leaf, _)| leaf);
+        }
+    }
+
+    let mut best: Option<(u64, u128)> = None;
+    for line in stdout.lines() {
+        let mut leaf_opt = None;
+        let mut val_opt = None;
+        let mut spent_opt: Option<bool> = None;
+        for tok in line.split_whitespace() {
+            if let Some(v) = tok.strip_prefix("leaf=") {
+                leaf_opt = v.parse::<u64>().ok();
+            } else if let Some(v) = tok.strip_prefix("value=") {
+                val_opt = v.parse::<u128>().ok();
+            } else if let Some(v) = tok.strip_prefix("spent=") {
+                spent_opt = match v.to_ascii_lowercase().as_str() {
+                    "false" => Some(false),
+                    "true" => Some(true),
+                    _ => None,
+                };
+            }
+        }
+        if spent_opt != Some(false) {
+            continue;
+        }
+        if let (Some(leaf), Some(val)) = (leaf_opt, val_opt)
+            && val >= min_value
+            && best.is_none_or(|(_, best_val)| val > best_val)
+        {
+            best = Some((leaf, val));
+        }
+    }
+    best.map(|(leaf, _)| leaf)
+}
+
+/// Discovers an unspent spendable note `leaf_index` via
+/// `fort scan --wallet <wallet> --rpc <rpc> --chain-id <chain_id> --check-spent` when
 /// `--leaf-index` / `FORT_LEAF_INDEX` is not explicitly provided.
 pub fn discover_spendable_leaf_index(
     fort_bin: &Path,
     wallet_path: &Path,
     rpc_url: &str,
+    chain_id: u64,
     min_value: u128,
 ) -> Result<u64> {
-    let validated_rpc = validate_rpc_url(rpc_url)?;
-    let out = Command::new(fort_bin)
-        .arg("scan")
-        .arg("--wallet")
-        .arg(sanitize_cli_path(wallet_path))
-        .arg("--rpc")
-        .arg(&validated_rpc)
+    let argv = build_fort_scan_args(wallet_path, rpc_url, chain_id)?;
+    let mut cmd = Command::new(fort_bin);
+    scrub_fort_command_env(&mut cmd);
+    let out = cmd
+        .args(&argv)
         .output()
         .wrap_err("failed to invoke `fort scan` for automatic --leaf-index discovery")?;
     if !out.status.success() {
@@ -399,28 +498,11 @@ pub fn discover_spendable_leaf_index(
         );
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let mut best: Option<(u64, u128)> = None;
-    for line in stdout.lines() {
-        let mut leaf_opt = None;
-        let mut val_opt = None;
-        for tok in line.split_whitespace() {
-            if let Some(v) = tok.strip_prefix("leaf=") {
-                leaf_opt = v.parse::<u64>().ok();
-            } else if let Some(v) = tok.strip_prefix("value=") {
-                val_opt = v.parse::<u128>().ok();
-            }
-        }
-        if let (Some(leaf), Some(val)) = (leaf_opt, val_opt)
-            && val >= min_value
-            && best.is_none_or(|(_, best_val)| val > best_val)
-        {
-            best = Some((leaf, val));
-        }
-    }
-    best.map(|(leaf, _)| leaf).ok_or_else(|| {
+    parse_spendable_leaf_index(&stdout, min_value).ok_or_else(|| {
         eyre::eyre!(
-            "no shielded note with balance >= {min_value} base units found via `fort scan`; \
-             fund wallet `{}` or pass `--leaf-index <N>` explicitly",
+            "no unspent shielded note with balance >= {min_value} base units found via \
+             `fort scan --chain-id {chain_id} --check-spent`; fund wallet `{}` or pass \
+             `--leaf-index <N>` explicitly",
             wallet_path.display()
         )
     })
@@ -662,7 +744,7 @@ pub async fn deploy_fortitude_contract(req: FortDeployRequest) -> Result<FortDep
         std::env::var("FORT_LEAF_INDEX").ok().and_then(|s| s.trim().parse::<u64>().ok())
     }) {
         Some(idx) => idx,
-        None => discover_spendable_leaf_index(&fort, &wallet_path, &rpc_url, fee_needed)?,
+        None => discover_spendable_leaf_index(&fort, &wallet_path, &rpc_url, chain_id, fee_needed)?,
     };
 
     let tmp = tempfile::tempdir()?;
@@ -691,16 +773,17 @@ pub async fn deploy_fortitude_contract(req: FortDeployRequest) -> Result<FortDep
         circuits_path.as_deref(),
     )?;
 
-    let out = Command::new(&fort).args(&argv).output().wrap_err("failed to execute `fort deploy`")?;
+    let mut cmd = Command::new(&fort);
+    scrub_fort_command_env(&mut cmd);
+    let out = cmd.args(&argv).output().wrap_err("failed to execute `fort deploy`")?;
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();
     if !out.status.success() {
         bail!("`fort deploy` failed ({}):\n{}\n{}", out.status, stderr.trim(), stdout.trim());
     }
 
-    let combined = format!("{stdout}\n{stderr}");
-    let deployed_to = extract_fort1_address(&combined);
-    let tx_hash = extract_tx_hash(&combined);
+    let deployed_to = extract_fort1_address(&stdout).or_else(|| extract_fort1_address(&stderr));
+    let tx_hash = extract_tx_hash(&stdout).or_else(|| extract_tx_hash(&stderr));
 
     Ok(FortDeployResult {
         contract_name: req.contract.contract_name.clone(),
@@ -767,19 +850,25 @@ pub async fn cast_send_fortitude(
     let fort = resolve_fort_binary(project_root, None)?;
     let wallet_arg = resolve_wallet_arg(wallet)?;
     let wallet_path = resolve_wallet_path(project_root, &wallet_arg);
+    let chain_id = status
+        .as_ref()
+        .map(|s| s.chain_id)
+        .filter(|&id| id != 0)
+        .unwrap_or(MARANAIA_CHAIN_ID);
 
     let resolved_leaf = match leaf_index.or_else(|| {
         std::env::var("FORT_LEAF_INDEX").ok().and_then(|s| s.trim().parse::<u64>().ok())
     }) {
         Some(idx) => idx,
-        None => discover_spendable_leaf_index(&fort, &wallet_path, &resolved_rpc, 20_000_000)?,
+        None => {
+            discover_spendable_leaf_index(&fort, &wallet_path, &resolved_rpc, chain_id, 20_000_000)?
+        }
     };
 
     let tmp = tempfile::tempdir()?;
     let payload_file = tmp.path().join("calldata.bin");
     write_restricted_file(&payload_file, &payload)?;
 
-    let chain_id = status.as_ref().map(|s| s.chain_id).filter(|&id| id != 0);
     let argv = build_fort_call_args(
         &resolved_rpc,
         &wallet_path,
@@ -790,10 +879,12 @@ pub async fn cast_send_fortitude(
         scoped,
         None,
         gas_limit,
-        chain_id,
+        Some(chain_id),
     )?;
 
-    let out = Command::new(&fort).args(&argv).output().wrap_err("failed to execute `fort call`")?;
+    let mut cmd = Command::new(&fort);
+    scrub_fort_command_env(&mut cmd);
+    let out = cmd.args(&argv).output().wrap_err("failed to execute `fort call`")?;
     if !out.status.success() {
         bail!(
             "`fort call` failed ({}):\n{}",
@@ -804,23 +895,123 @@ pub async fn cast_send_fortitude(
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
-fn extract_fort1_address(text: &str) -> Option<String> {
-    for tok in text.split(|c: char| !c.is_ascii_alphanumeric()) {
-        if tok.starts_with("fort1") && FortAddress::is_fort_bech32(tok) {
-            return Some(tok.to_string());
+/// Returns `true` iff `s` is an exact canonical 63-character lowercase Bech32m Fortitude
+/// address (`fort1[a-z0-9]{58}`) with a valid checksum and 32-byte payload.
+pub fn is_strict_fort1_address(s: &str) -> bool {
+    s.len() == 63
+        && s.starts_with("fort1")
+        && s[5..].bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && FortAddress::from_bech32m(s).is_ok()
+}
+
+/// Validates an exact 32-byte (64-hex-char, optional `0x` prefix) transaction hash.
+pub fn parse_strict_tx_hash(s: &str) -> Option<String> {
+    let trimmed = s.trim().trim_matches(|c| matches!(c, '"' | '\'' | ',' | ';' | ')' | '('));
+    let clean = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    if clean.len() == 64 && clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(format!("0x{}", clean.to_ascii_lowercase()))
+    } else {
+        None
+    }
+}
+
+fn extract_embedded_json_objects(text: &str) -> Vec<Value> {
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            let mut stream = serde_json::Deserializer::from_str(&text[i..]).into_iter::<Value>();
+            if let Some(Ok(val)) = stream.next() {
+                if val.is_object() {
+                    out.push(val);
+                }
+                i += stream.byte_offset().max(1);
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Extracts a validated canonical `fort1[a-z0-9]{58}` contract address from `fort deploy` output,
+/// preferring structured JSON fields (`deployed_contract`, `contract_address`, `address`) and
+/// explicit labeled lines (`Contract address: ...`) over loose scraping (`FOUNDRY-002`).
+pub fn extract_fort1_address(text: &str) -> Option<String> {
+    for obj in extract_embedded_json_objects(text) {
+        for key in ["deployed_contract", "contract_address", "address"] {
+            if let Some(s) = obj.get(key).and_then(|v| v.as_str()).map(str::trim)
+                && is_strict_fort1_address(s)
+            {
+                return Some(s.to_string());
+            }
+        }
+    }
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        for prefix in ["contract address:", "deployed_contract:", "deployed to:", "contract:"] {
+            if lower.starts_with(prefix) {
+                let rest = trimmed[prefix.len()..].trim();
+                if let Some(tok) = rest.split_whitespace().next() {
+                    let clean = tok.trim_matches(|c| matches!(c, '"' | '\'' | ',' | ';'));
+                    if is_strict_fort1_address(clean) {
+                        return Some(clean.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    for tok in text.split_whitespace() {
+        if tok.contains("://") {
+            continue;
+        }
+        let clean = tok.trim_matches(|c| matches!(c, '"' | '\'' | ',' | ';' | '(' | ')' | '[' | ']'));
+        if is_strict_fort1_address(clean) {
+            return Some(clean.to_string());
         }
     }
     None
 }
 
-fn extract_tx_hash(text: &str) -> Option<String> {
+/// Extracts a validated 64-hex transaction hash from `fort deploy` output, strictly checking
+/// structured JSON fields (`tx_hash`, `txHash`, `transaction_hash`, `transactionHash`) and
+/// explicit labeled lines — never scraping unrelated 64-hex fields such as `code_hash`
+/// (`FOUNDRY-002`).
+pub fn extract_tx_hash(text: &str) -> Option<String> {
+    for obj in extract_embedded_json_objects(text) {
+        for key in ["tx_hash", "txHash", "transaction_hash", "transactionHash"] {
+            if let Some(s) = obj.get(key).and_then(|v| v.as_str())
+                && let Some(hash) = parse_strict_tx_hash(s)
+            {
+                return Some(hash);
+            }
+        }
+    }
+
     for line in text.lines() {
-        let lower = line.to_ascii_lowercase();
-        if lower.contains("tx") || lower.contains("hash") {
-            for tok in line.split(|c: char| !c.is_ascii_hexdigit() && c != 'x' && c != 'X') {
-                let clean = tok.trim_start_matches("0x").trim_start_matches("0X");
-                if clean.len() == 64 && clean.chars().all(|c| c.is_ascii_hexdigit()) {
-                    return Some(format!("0x{clean}"));
+        let trimmed = line.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        for prefix in [
+            "tx_hash:",
+            "tx hash:",
+            "transaction_hash:",
+            "transaction hash:",
+            "tx:",
+            "waiting for deploy tx ",
+        ] {
+            if lower.starts_with(prefix) {
+                let rest = trimmed[prefix.len()..].trim();
+                if let Some(tok) = rest.split_whitespace().next()
+                    && let Some(hash) = parse_strict_tx_hash(tok)
+                {
+                    return Some(hash);
                 }
             }
         }

@@ -21,6 +21,8 @@ pub fn run() -> Result<()> {
 
 /// Setup the exception handler and other utilities.
 pub fn setup() -> Result<Vec<String>> {
+    #[cfg(feature = "fortitude")]
+    foundry_fortitude::compiler::snapshot_trusted_env();
     utils::common_setup()
 }
 
