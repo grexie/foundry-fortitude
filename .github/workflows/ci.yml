@@ -17,19 +17,40 @@ jobs:
     name: Fortitude VM, Config & Verify Tests
     runs-on: ubuntu-24.04
     steps:
-      - name: Checkout repository
+      - name: Checkout foundry-fortitude
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          path: foundry-fortitude
+
+      - name: Checkout grexie/fortitude sibling for forc compiler binary
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          repository: grexie/fortitude
+          path: fortitude
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
+          targets: wasm32-wasip2
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            fortitude
+            foundry-fortitude
+
+      - name: Build forc compiler binary
+        working-directory: fortitude
+        run: cargo build --release --locked -p forc
 
       - name: Build forge binary for verification tests
+        working-directory: foundry-fortitude
         run: cargo build --locked --bin forge
 
       - name: Run Fortitude Foundry crate tests
+        working-directory: foundry-fortitude
+        env:
+          FORTITUDE_FORC: ${{ github.workspace }}/fortitude/target/release/forc
         run: cargo test --locked -p foundry-fortitude -p foundry-config -p forge-verify
