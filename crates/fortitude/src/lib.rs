@@ -1,8 +1,8 @@
 //! Fortitude network backend for Foundry (`forge`, `cast`, `anvil`).
 //!
 //! Provides:
-//! - Canonical Bech32m `fort1...` / 32-byte `tag32` address handling ([`address`])
-//! - Canonical FIP-4 ABI encoding, decoding, and SHA3-256 selector derivation ([`abi`])
+//! - Canonical Bech32m `fort1...` 32-byte `address` and contract+chain-bound 40-byte `tag40` (`ft1...` Base36) handling ([`address`])
+//! - Canonical FIP-4 ABI encoding, decoding, `tag40`/`bytes40`/`address` support, FRC-165 interface IDs, and SHA3-256 selector derivation ([`abi`])
 //! - `forc` compiler integration and Foundry External Compiler Adapter protocol ([`compiler`])
 //! - Fortitude RPC & `fort` CLI wallet/deployment bridge ([`rpc`])
 //! - Fortscan reproducible source verification provider ([`verify`])
@@ -40,9 +40,9 @@ pub const MAINNET_RPC_URL: &str = "https://rpc.mainnet.fortitude.grexie.com";
 /// Default Fortscan explorer & verification API base URL.
 pub const DEFAULT_FORTSCAN_URL: &str = "https://fortscan.grexie.com";
 
-/// Canonical Maranaia Testnet (`v0.8.10`+) genesis hash (`Chain 4314`).
+/// Canonical Maranaia Testnet (`v0.9.4` Protocol V17) genesis hash (`Chain 4314`).
 pub const MARANAIA_GENESIS_HASH_HEX: &str =
-    "d3ea96d20030ba39d0af8a32b6e37ed7feca0c63b565992120583c6669002aad";
+    "9052935d74fd616017059ba7fc7b0806faef44e462da5f7f3a28db51668460ec";
 
 /// Computes the deterministic fallback genesis hash for `chain_id` (`fort:genesis:v1: || chain_id`),
 /// matching `fort-node::types::default_genesis_hash`.

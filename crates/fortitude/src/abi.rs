@@ -1,23 +1,62 @@
 //! Canonical FIP-4 ABI selector derivation, wire encoding, decoding, and Foundry `JsonAbi`
 //! conversion.
 //!
-//! FIP-4 wire conventions:
+//! FIP-4 wire conventions (`v0.9.4`):
 //! - Function selector: first 4 bytes of `SHA3-256(canonicalSignature)` (`0x00000000` for `init`)
 //! - Unsigned/signed integers (`uint8..256`, `int8..256`): exact-width little-endian bytes
 //! - `bool`: 1 byte (`0x00` or `0x01`; any byte > 1 is rejected)
-//! - `tag32` / `address` / `bytes32`: 32 raw bytes (strict 32-byte scoped `tag32` hex; raw `fort1...`
-//!   wallet addresses and 20-byte EVM addresses are rejected to prevent permanent token loss)
+//! - `tag40`: 40 raw bytes (`raw_tag[32] || checksum[8]`, canonical `"ft1..."` 65-char Base36 or 40B hex)
+//! - `bytes40`: 40 raw bytes (external contract-scoped `tag40` pass-through, `"ft1..."` Base36 or 40B hex)
+//! - `address`: 32 raw bytes (canonical `fort1...` Bech32m contract address or 32B hex)
+//! - `tag32` (legacy): 32 raw bytes (strict 32-byte scoped hex; raw `fort1...` and 20-byte EVM addresses rejected)
 //! - `bytes1..bytes32`: exact `N` raw bytes (no silent padding)
 //! - `bytes` / `string`: `u16` little-endian byte length prefix followed by raw bytes
 //! - `T[]`: `u16` little-endian element count followed by tightly packed FIP-4 elements
 //! - `T[N]`: `N` tightly packed FIP-4 elements
 //! - Trailing `zkProof` parameter on `external shielded` functions: `u32` little-endian length prefix
 
-use crate::address::FortAddress;
+use crate::address::{FortAddress, Tag40, encode_tag40_base36};
 use alloy_json_abi::{Constructor, Event, EventParam, Function, JsonAbi, Param, StateMutability};
 use eyre::{Result, bail, eyre};
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Sha3_256};
+
+/// Canonical `v0.9.4` `tag40`-native FRC-165 interface IDs and key FIP-4 selectors.
+pub const IFRC165_INTERFACE_ID: [u8; 4] = [0x80, 0xad, 0xa4, 0x1b];
+pub const IFRC20_INTERFACE_ID: [u8; 4] = [0x4b, 0x0d, 0x70, 0x34];
+pub const IFRC20_PUSH_INTERFACE_ID: [u8; 4] = [0x5c, 0x76, 0x62, 0x78];
+pub const IFRC20_RECEIVER_INTERFACE_ID: [u8; 4] = [0xad, 0x53, 0x7f, 0xe0];
+pub const IFRC721_INTERFACE_ID: [u8; 4] = [0xa5, 0xc4, 0xde, 0x59];
+pub const IFRC721_PUSH_INTERFACE_ID: [u8; 4] = [0x58, 0x70, 0x8d, 0xd5];
+pub const IFRC721_RECEIVER_INTERFACE_ID: [u8; 4] = [0x13, 0x94, 0xf8, 0xfe];
+pub const IFRC1155_INTERFACE_ID: [u8; 4] = [0x00, 0xfa, 0x27, 0x33];
+pub const IFRC1155_PUSH_INTERFACE_ID: [u8; 4] = [0xa5, 0x45, 0x9c, 0xbf];
+pub const IFRC1155_RECEIVER_INTERFACE_ID: [u8; 4] = [0xf2, 0xb4, 0x81, 0xdc];
+pub const IFRC4626_INTERFACE_ID: [u8; 4] = [0xa9, 0xc0, 0x0f, 0x7e];
+pub const IFRC2634_SCOPED_PERMIT_INTERFACE_ID: [u8; 4] = [0x3d, 0x59, 0x37, 0xa6];
+pub const IFIP4337_ACCOUNT_INTERFACE_ID: [u8; 4] = [0x42, 0xb0, 0xce, 0x3b];
+pub const IFIP1967_UUPS_INTERFACE_ID: [u8; 4] = [0x21, 0x66, 0x22, 0x1e];
+
+pub const SEL_FRC20_BALANCE_OF: [u8; 4] = [0x90, 0x0a, 0x5b, 0x6b];
+pub const SEL_FRC20_TRANSFER: [u8; 4] = [0x09, 0x83, 0xa4, 0x8d];
+pub const SEL_FRC20_APPROVE: [u8; 4] = [0x3a, 0xe5, 0x32, 0xdd];
+pub const SEL_FRC20_ALLOWANCE: [u8; 4] = [0xc6, 0xa4, 0x8d, 0xc1];
+pub const SEL_FRC20_TRANSFER_FROM: [u8; 4] = [0x62, 0xbc, 0x3b, 0xd8];
+pub const SEL_FRC20_TRANSFER_AND_CALL: [u8; 4] = [0x5c, 0x76, 0x62, 0x78];
+pub const SEL_FRC20_ON_RECEIVED: [u8; 4] = [0xad, 0x53, 0x7f, 0xe0];
+pub const SEL_FRC2634_CONSUME_SCOPED_PERMIT_AND_CALL: [u8; 4] = [0xc6, 0xd5, 0xe2, 0xbd];
+
+/// Computes the canonical FRC-165 interface ID (XOR of FIP-4 selectors for the interface's own functions).
+pub fn frc165_interface_id(canonical_signatures: &[&str]) -> [u8; 4] {
+    let mut id = [0u8; 4];
+    for sig in canonical_signatures {
+        let sel = fip4_selector(sig);
+        for i in 0..4 {
+            id[i] ^= sel[i];
+        }
+    }
+    id
+}
 
 /// Canonical FIP-4 4-byte SHA3-256 selector.
 pub fn fip4_selector(canonical_signature: &str) -> [u8; 4] {
@@ -72,7 +111,8 @@ impl ParsedSignature {
         format!("{}({})", self.name, normalized.join(","))
     }
 
-    /// Canonical Forlica FIP-4 signature matching `forc` (`address` -> `tag32`, `uint64` -> `u64`,
+    /// Canonical Forlica FIP-4 signature matching `forc v0.9.4` (`address` stays `address`,
+    /// `tag40` stays `tag40`, `bytes40` stays `bytes40`, `tag32` stays `tag32`, `uint64` -> `u64`,
     /// recursively through `T[]`, `T[N]`, and tuples).
     pub fn canonical_forlica_signature(&self) -> String {
         let normalized: Vec<String> =
@@ -211,8 +251,9 @@ pub fn canonical_type(ty: &str) -> String {
     }
 }
 
-/// Normalizes a type string recursively to `forc`'s exact canonical FIP-4 selector type spelling
-/// (`address` -> `tag32`, `uint64` -> `u64`, `uint64[]` -> `u64[]`, `address[]` -> `tag32[]`, etc.).
+/// Normalizes a type string recursively to `forc v0.9.4`'s exact canonical FIP-4 selector type spelling
+/// (`address` -> `address`, `tag40` -> `tag40`, `bytes40` -> `bytes40`, `tag32` -> `tag32`,
+/// `uint64` -> `u64`, `uint64[]` -> `u64[]`, `tag40[]` -> `tag40[]`, etc.).
 pub fn canonical_fip4_type(ty: &str) -> String {
     let t = ty.trim();
     if let Some((inner, fixed_len)) = split_array_suffix(t) {
@@ -231,7 +272,10 @@ pub fn canonical_fip4_type(ty: &str) -> String {
         return format!("({})", elems.join(","));
     }
     match canonical_type(t).as_str() {
-        "address" => "tag32".to_string(),
+        "address" => "address".to_string(),
+        "tag40" => "tag40".to_string(),
+        "bytes40" => "bytes40".to_string(),
+        "tag32" => "tag32".to_string(),
         "uint8" => "u8".to_string(),
         "uint16" => "u16".to_string(),
         "uint32" => "u32".to_string(),
@@ -257,6 +301,30 @@ pub fn encode_call(sig: &ParsedSignature, args: &[String]) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     out.extend_from_slice(&sig.selector());
     encode_args_into(&sig.inputs, args, false, &mut out)?;
+    Ok(out)
+}
+
+/// Encodes a complete FIP-4 call payload and strictly verifies every `tag40` argument
+/// (including nested `tag40[]`, `tag40[N]`, and tuples) against `(chain_id, contract_addr)`.
+pub fn encode_call_for_contract(
+    sig: &ParsedSignature,
+    args: &[String],
+    chain_id: u64,
+    contract_addr: FortAddress,
+) -> Result<Vec<u8>> {
+    if sig.inputs.len() != args.len() {
+        bail!(
+            "function `{}` expects {} argument(s), got {}",
+            sig.raw_signature(),
+            sig.inputs.len(),
+            args.len()
+        );
+    }
+    let mut out = Vec::new();
+    out.extend_from_slice(&sig.selector());
+    for (ty, raw) in sig.inputs.iter().zip(args.iter()) {
+        encode_value_with_context(ty, raw, false, Some((chain_id, contract_addr)), &mut out)?;
+    }
     Ok(out)
 }
 
@@ -344,6 +412,18 @@ fn unquote_item(s: &str) -> String {
 
 /// Encodes a single typed FIP-4 argument value into `out`.
 pub fn encode_value(ty: &str, raw: &str, u32_len_prefix: bool, out: &mut Vec<u8>) -> Result<()> {
+    encode_value_with_context(ty, raw, u32_len_prefix, None, out)
+}
+
+/// Encodes a single typed FIP-4 argument value into `out`, optionally verifying `tag40`
+/// checksums against `(chain_id, contract_addr)`.
+pub fn encode_value_with_context(
+    ty: &str,
+    raw: &str,
+    u32_len_prefix: bool,
+    tag40_ctx: Option<(u64, FortAddress)>,
+    out: &mut Vec<u8>,
+) -> Result<()> {
     let ty = canonical_type(ty);
     let val = raw.trim();
 
@@ -358,7 +438,7 @@ pub fn encode_value(ty: &str, raw: &str, u32_len_prefix: bool, out: &mut Vec<u8>
                     .map_err(|_| eyre!("array length {} exceeds FIP-4 u16 limit", items.len()))?;
                 out.extend_from_slice(&count.to_le_bytes());
                 for item in &items {
-                    encode_value(inner, item, false, out)?;
+                    encode_value_with_context(inner, item, false, tag40_ctx, out)?;
                 }
             }
             Some(expected) => {
@@ -369,7 +449,7 @@ pub fn encode_value(ty: &str, raw: &str, u32_len_prefix: bool, out: &mut Vec<u8>
                     );
                 }
                 for item in &items {
-                    encode_value(inner, item, false, out)?;
+                    encode_value_with_context(inner, item, false, tag40_ctx, out)?;
                 }
             }
         }
@@ -392,7 +472,7 @@ pub fn encode_value(ty: &str, raw: &str, u32_len_prefix: bool, out: &mut Vec<u8>
             );
         }
         for (ety, item) in elem_types.iter().zip(items.iter()) {
-            encode_value(ety, item, false, out)?;
+            encode_value_with_context(ety, item, false, tag40_ctx, out)?;
         }
         return Ok(());
     }
@@ -406,9 +486,26 @@ pub fn encode_value(ty: &str, raw: &str, u32_len_prefix: bool, out: &mut Vec<u8>
             };
             out.push(b);
         }
-        "tag32" | "address" => {
-            // Strict contract-scoped `tag32` enforcement: rejects raw `fort1...` Bech32m addresses
-            // and 20-byte EVM addresses to prevent permanent loss of FRC-20 / contract funds.
+        "tag40" => {
+            let tag = match tag40_ctx {
+                Some((chain_id, contract_addr)) => {
+                    Tag40::parse_for_contract(val, chain_id, contract_addr)?
+                }
+                None => Tag40::parse_strict(val)?,
+            };
+            out.extend_from_slice(tag.as_bytes());
+        }
+        "bytes40" => {
+            let b40 = Tag40::parse_bytes40(val)?;
+            out.extend_from_slice(b40.as_bytes());
+        }
+        "address" => {
+            let addr = FortAddress::parse_contract_address(val)?;
+            out.extend_from_slice(addr.as_bytes());
+        }
+        "tag32" => {
+            // Strict legacy contract-scoped `tag32` enforcement: rejects raw `fort1...` Bech32m
+            // addresses and 20-byte EVM addresses to prevent permanent loss of contract funds.
             let tag = FortAddress::parse_tag32_strict(val)?;
             out.extend_from_slice(tag.as_bytes());
         }
@@ -548,9 +645,27 @@ pub fn decode_value(ty: &str, data: &[u8], cursor: &mut usize) -> Result<String>
                 other => bail!("invalid FIP-4 bool byte {other:#04x} (expected 0x00 or 0x01)"),
             }
         }
-        "tag32" | "address" => {
-            if *cursor + 32 > data.len() {
+        "tag40" | "bytes40" => {
+            if *cursor + 40 > data.len() {
                 bail!("truncated FIP-4 {ty} return at offset {}", *cursor);
+            }
+            let mut arr = [0u8; 40];
+            arr.copy_from_slice(&data[*cursor..*cursor + 40]);
+            *cursor += 40;
+            Ok(encode_tag40_base36(&arr))
+        }
+        "address" => {
+            if *cursor + 32 > data.len() {
+                bail!("truncated FIP-4 address return at offset {}", *cursor);
+            }
+            let mut arr = [0u8; 32];
+            arr.copy_from_slice(&data[*cursor..*cursor + 32]);
+            *cursor += 32;
+            Ok(FortAddress(arr).to_bech32m())
+        }
+        "tag32" => {
+            if *cursor + 32 > data.len() {
+                bail!("truncated FIP-4 tag32 return at offset {}", *cursor);
             }
             let mut arr = [0u8; 32];
             arr.copy_from_slice(&data[*cursor..*cursor + 32]);
@@ -815,7 +930,8 @@ fn map_forc_ty_to_alloy(t: &str) -> String {
         };
     }
     match trimmed {
-        "tag32" => "bytes32".to_string(),
+        "tag40" | "bytes40" => "bytes".to_string(),
+        "tag32" | "address" => "bytes32".to_string(),
         other => canonical_type(other),
     }
 }
@@ -932,13 +1048,18 @@ mod tests {
     }
 
     #[test]
-    fn foundry_008_rejects_raw_fort1_and_20_byte_evm_for_tag32() {
+    fn foundry_008_rejects_raw_fort1_and_20_byte_evm_for_tag32_and_tag40() {
         let bech32 = FortAddress([0x11u8; 32]).to_bech32m();
         let mut out = Vec::new();
         assert!(encode_value("tag32", &bech32, false, &mut out).is_err());
-        assert!(encode_value("address", &bech32, false, &mut out).is_err());
+        assert!(encode_value("tag40", &bech32, false, &mut out).is_err());
+        assert!(encode_value("bytes40", &bech32, false, &mut out).is_err());
         assert!(
             encode_value("tag32", "0x0000000000000000000000000000000000000001", false, &mut out)
+                .is_err()
+        );
+        assert!(
+            encode_value("tag40", "0x0000000000000000000000000000000000000001", false, &mut out)
                 .is_err()
         );
         assert!(
@@ -950,6 +1071,12 @@ mod tests {
             )
             .is_err()
         );
+        // `address` accepts canonical 32-byte `fort1...` contract addresses and rejects `ft1...` `tag40`
+        out.clear();
+        encode_value("address", &bech32, false, &mut out).unwrap();
+        assert_eq!(out, [0x11u8; 32]);
+        let decoded_addr = decode_returns(&["address".to_string()], &out).unwrap();
+        assert_eq!(decoded_addr, vec![bech32]);
     }
 
     #[test]
@@ -971,23 +1098,111 @@ mod tests {
         encode_value("bytes4", "0x12345678", false, &mut out).unwrap();
         assert_eq!(out, vec![0x12, 0x34, 0x56, 0x78]);
 
-        // Recursive canonical_fip4_type for arrays
+        // Recursive canonical_fip4_type for arrays (`address` -> `address`, `tag40` -> `tag40`, `bytes40` -> `bytes40`)
         let sig = ParsedSignature::parse("batch(uint64[],address[])(uint64[])").unwrap();
-        assert_eq!(sig.canonical_forlica_signature(), "batch(u64[],tag32[])");
+        assert_eq!(sig.canonical_forlica_signature(), "batch(u64[],address[])");
 
-        // Dynamic array roundtrip
-        let tag_a = format!("0x{}", hex::encode([0xAAu8; 32]));
-        let tag_b = format!("0x{}", hex::encode([0xBBu8; 32]));
+        // Dynamic array roundtrip with canonical `fort1...` addresses
+        let addr_a = FortAddress([0xAAu8; 32]).to_bech32m();
+        let addr_b = FortAddress([0xBBu8; 32]).to_bech32m();
         let call = encode_call(
             &sig,
-            &["[10, 20, 30]".to_string(), format!("[{tag_a}, {tag_b}]")],
+            &["[10, 20, 30]".to_string(), format!("[{addr_a}, {addr_b}]")],
         )
         .unwrap();
-        assert_eq!(&call[..4], &fip4_selector("batch(u64[],tag32[])"));
-        // Decode back the two array arguments
+        assert_eq!(&call[..4], &fip4_selector("batch(u64[],address[])"));
         let decoded =
-            decode_returns(&["uint64[]".to_string(), "tag32[]".to_string()], &call[4..]).unwrap();
+            decode_returns(&["uint64[]".to_string(), "address[]".to_string()], &call[4..]).unwrap();
         assert_eq!(decoded[0], "[10, 20, 30]");
-        assert_eq!(decoded[1], format!("[{tag_a}, {tag_b}]"));
+        assert_eq!(decoded[1], format!("[{addr_a}, {addr_b}]"));
+
+        // `tag40` / `bytes40` call encoding, contract-binding check, and Base36 roundtrip
+        let contract = FortAddress([0xCCu8; 32]);
+        let other_contract = FortAddress([0xDDu8; 32]);
+        let alice_tag = Tag40::derive([0x11u8; 32], 4314, contract);
+        let xfer_sig = ParsedSignature::parse("transfer(tag40,uint256)(bool)").unwrap();
+        assert_eq!(xfer_sig.selector(), SEL_FRC20_TRANSFER);
+        let encoded_ok = encode_call_for_contract(
+            &xfer_sig,
+            &[alice_tag.to_base36(), "500".to_string()],
+            4314,
+            contract,
+        )
+        .unwrap();
+        assert_eq!(encoded_ok.len(), 4 + 40 + 32);
+        assert_eq!(
+            decode_returns(&["tag40".to_string(), "uint256".to_string()], &encoded_ok[4..]).unwrap(),
+            vec![alice_tag.to_base36(), "500".to_string()]
+        );
+        // Wrong contract or wrong chain MUST fail client-side verification
+        assert!(
+            encode_call_for_contract(
+                &xfer_sig,
+                &[alice_tag.to_base36(), "500".to_string()],
+                4314,
+                other_contract,
+            )
+            .is_err()
+        );
+        assert!(
+            encode_call_for_contract(
+                &xfer_sig,
+                &[alice_tag.to_base36(), "500".to_string()],
+                4134,
+                contract,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn canonical_v094_tag40_selectors_and_frc165_interface_ids() {
+        assert_eq!(fip4_selector("supportsInterface(bytes4)"), IFRC165_INTERFACE_ID);
+        assert_eq!(fip4_selector("balanceOf(tag40)"), SEL_FRC20_BALANCE_OF);
+        assert_eq!(fip4_selector("transfer(tag40,uint256)"), SEL_FRC20_TRANSFER);
+        assert_eq!(fip4_selector("approve(tag40,uint256)"), SEL_FRC20_APPROVE);
+        assert_eq!(fip4_selector("allowance(tag40,tag40)"), SEL_FRC20_ALLOWANCE);
+        assert_eq!(fip4_selector("transferFrom(tag40,tag40,uint256)"), SEL_FRC20_TRANSFER_FROM);
+        assert_eq!(fip4_selector("transferAndCall(address,uint256,bytes)"), SEL_FRC20_TRANSFER_AND_CALL);
+        assert_eq!(fip4_selector("onFRC20Received(bytes40,uint256,bytes)"), SEL_FRC20_ON_RECEIVED);
+        assert_eq!(
+            fip4_selector(
+                "consumeScopedPermitAndCall(bytes32,address,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,uint128,uint128,u64,bytes,bytes)"
+            ),
+            SEL_FRC2634_CONSUME_SCOPED_PERMIT_AND_CALL
+        );
+
+        assert_eq!(
+            frc165_interface_id(&[
+                "name()",
+                "symbol()",
+                "decimals()",
+                "iconUrl()",
+                "totalSupply()",
+                "balanceOf(tag40)",
+                "transfer(tag40,uint256)",
+                "approve(tag40,uint256)",
+                "allowance(tag40,tag40)",
+                "transferFrom(tag40,tag40,uint256)",
+            ]),
+            IFRC20_INTERFACE_ID
+        );
+        assert_eq!(
+            frc165_interface_id(&["transferAndCall(address,uint256,bytes)"]),
+            IFRC20_PUSH_INTERFACE_ID
+        );
+        assert_eq!(
+            frc165_interface_id(&["onFRC20Received(bytes40,uint256,bytes)"]),
+            IFRC20_RECEIVER_INTERFACE_ID
+        );
+        assert_eq!(
+            frc165_interface_id(&[
+                "domainSeparator()",
+                "genesisHash()",
+                "isPermitNullified(bytes32)",
+                "consumeScopedPermitAndCall(bytes32,address,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,uint128,uint128,u64,bytes,bytes)",
+            ]),
+            IFRC2634_SCOPED_PERMIT_INTERFACE_ID
+        );
     }
 }

@@ -5,8 +5,8 @@
 
 use crate::{
     MARANAIA_CHAIN_ID,
-    abi::{ParsedSignature, decode_returns, encode_args, encode_call},
-    address::FortAddress,
+    abi::{ParsedSignature, decode_returns, encode_args, encode_call, encode_call_for_contract},
+    address::{FortAddress, Tag40},
     compiler::{
         CompiledForlicaContract, resolve_fort_binary, scrub_fort_command_env,
         validate_contract_name, validate_storage_mode,
@@ -233,7 +233,13 @@ impl FortitudeRpcClient {
             "data_hex": hex::encode(data),
         });
         if let Some(tag) = caller_tag {
-            body["caller_tag_hex"] = json!(tag.trim_start_matches("0x"));
+            let trimmed = tag.trim();
+            let raw_hex = if Tag40::is_tag40_base36(trimmed) {
+                hex::encode(Tag40::parse_strict(trimmed)?.raw())
+            } else {
+                trimmed.trim_start_matches("0x").trim_start_matches("0X").to_string()
+            };
+            body["caller_tag_hex"] = json!(raw_hex);
         }
         if let Some(h) = height {
             body["height"] = json!(h);
@@ -945,20 +951,32 @@ pub async fn cast_send_fortitude(
     gas_limit: Option<u64>,
 ) -> Result<String> {
     let resolved_rpc = validate_rpc_url(rpc_url)?;
-    let canonical_to = FortAddress::parse_contract_address(to)?.to_bech32m();
+    let target_addr = FortAddress::parse_contract_address(to)?;
+    let canonical_to = target_addr.to_bech32m();
+    let client = FortitudeRpcClient::new(&resolved_rpc)?;
+    let status_res = client.status().await;
+
+    let known_chain_id = status_res
+        .as_ref()
+        .ok()
+        .map(|s| s.chain_id)
+        .filter(|&id| id != 0)
+        .or_else(|| chain_id.filter(|&id| id != 0));
+
     let payload = match sig_or_data {
         Some(raw) if raw.starts_with("0x") || raw.starts_with("0X") => {
             hex::decode(raw.trim_start_matches("0x").trim_start_matches("0X"))?
         }
         Some(sig_str) => {
             let sig = ParsedSignature::parse(sig_str)?;
-            encode_call(&sig, args)?
+            if let Some(cid) = known_chain_id {
+                encode_call_for_contract(&sig, args, cid, target_addr)?
+            } else {
+                encode_call(&sig, args)?
+            }
         }
         None => Vec::new(),
     };
-
-    let client = FortitudeRpcClient::new(&resolved_rpc)?;
-    let status_res = client.status().await;
 
     // Fast path ONLY for local loopback `anvil --network fortitude` simulation devnet
     // (`status.simulation == true` AND `is_loopback_url(&resolved_rpc)`, `FOUNDRY-003`).

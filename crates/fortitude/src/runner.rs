@@ -5,6 +5,7 @@ use crate::{
         ForcAbiEntry, canonical_type, encode_value, i256_le_to_decimal, split_array_suffix,
         split_top_level_types, u256_le_to_decimal,
     },
+    address::{FortAddress, Tag40, encode_tag40_base36},
     compiler::{CompiledForlicaContract, ForcSettings, compile_forlica_file, discover_forlica_sources},
     vm::{CallFrame, DEFAULT_TEST_FUEL, ExecOutcome, FortitudeVm, WorldState},
 };
@@ -322,8 +323,14 @@ pub async fn run_forlica_tests(cfg: FortTestConfig) -> Result<FortTestSuiteSumma
                                 let mut h_payload = h_sel.to_vec();
                                 let mut h_args_dbg = Vec::new();
                                 let mut encode_ok = true;
+                                let chain_id = world.lock().unwrap().chain_id;
                                 for p in &handler.inputs {
-                                    let val = generate_fuzz_value(&p.ty, run_idx + step as u32, &mut rng);
+                                    let val = generate_fuzz_value_for_contract(
+                                        &p.ty,
+                                        run_idx + step as u32,
+                                        &mut rng,
+                                        Some((chain_id, test_addr)),
+                                    );
                                     h_args_dbg.push(format!("{}={val}", p.ty));
                                     if encode_value(&p.ty, &val, false, &mut h_payload).is_err() {
                                         encode_ok = false;
@@ -404,8 +411,14 @@ pub async fn run_forlica_tests(cfg: FortTestConfig) -> Result<FortTestSuiteSumma
                     let mut payload = selector.to_vec();
                     let mut fuzz_args_dbg = Vec::new();
                     if is_fuzz {
+                        let chain_id = world.lock().unwrap().chain_id;
                         for p in &entry.inputs {
-                            let val = generate_fuzz_value(&p.ty, run_idx, &mut rng);
+                            let val = generate_fuzz_value_for_contract(
+                                &p.ty,
+                                run_idx,
+                                &mut rng,
+                                Some((chain_id, test_addr)),
+                            );
                             fuzz_args_dbg.push(format!("{}={val}", p.ty));
                             if let Err(e) = encode_value(&p.ty, &val, false, &mut payload) {
                                 case_ok = false;
@@ -546,9 +559,20 @@ fn parse_selector(sel: &str) -> Option<[u8; 4]> {
 }
 
 /// Generates boundary + full-width pseudo-random fuzz values covering the full Forlica/FIP-4
-/// type space (`bool`, `tag32`, `bytes1..bytes32`, `bytes`, `string`, `uint8..uint256`,
-/// `int8..int256`, `T[]`, `T[N]`, and tuples).
+/// type space (`bool`, `tag40`, `bytes40`, `address`, `tag32`, `bytes1..bytes32`, `bytes`,
+/// `string`, `uint8..uint256`, `int8..int256`, `T[]`, `T[N]`, and tuples).
 pub fn generate_fuzz_value(ty: &str, run_idx: u32, rng: &mut StdRng) -> String {
+    generate_fuzz_value_for_contract(ty, run_idx, rng, None)
+}
+
+/// Like [`generate_fuzz_value`], deriving contract-and-chain-checksummed `tag40` (`ft1...`)
+/// values when `tag40_ctx` is provided so fuzzed `tag40` parameters pass Solid VM ABI verification.
+pub fn generate_fuzz_value_for_contract(
+    ty: &str,
+    run_idx: u32,
+    rng: &mut StdRng,
+    tag40_ctx: Option<(u64, FortAddress)>,
+) -> String {
     let ty = canonical_type(ty);
 
     // Dynamic (`T[]`) and fixed (`T[N]`) arrays.
@@ -563,7 +587,12 @@ pub fn generate_fuzz_value(ty: &str, run_idx: u32, rng: &mut StdRng) -> String {
         };
         let items: Vec<String> = (0..len)
             .map(|i| {
-                let v = generate_fuzz_value(inner, run_idx.wrapping_add(i as u32), rng);
+                let v = generate_fuzz_value_for_contract(
+                    inner,
+                    run_idx.wrapping_add(i as u32),
+                    rng,
+                    tag40_ctx,
+                );
                 if inner == "string" { format!("\"{v}\"") } else { v }
             })
             .collect();
@@ -577,7 +606,12 @@ pub fn generate_fuzz_value(ty: &str, run_idx: u32, rng: &mut StdRng) -> String {
             .iter()
             .enumerate()
             .map(|(i, ety)| {
-                let v = generate_fuzz_value(ety, run_idx.wrapping_add(i as u32), rng);
+                let v = generate_fuzz_value_for_contract(
+                    ety,
+                    run_idx.wrapping_add(i as u32),
+                    rng,
+                    tag40_ctx,
+                );
                 if canonical_type(ety) == "string" { format!("\"{v}\"") } else { v }
             })
             .collect();
@@ -590,7 +624,36 @@ pub fn generate_fuzz_value(ty: &str, run_idx: u32, rng: &mut StdRng) -> String {
             1 => "true".to_string(),
             _ => if rng.random_bool(0.5) { "true" } else { "false" }.to_string(),
         },
-        "tag32" | "address" => {
+        "tag40" => {
+            let mut raw = [0u8; 32];
+            match run_idx {
+                0 => {}
+                1 => raw.fill(0xff),
+                _ => rng.fill(&mut raw),
+            }
+            let (chain_id, contract_addr) =
+                tag40_ctx.unwrap_or((crate::MARANAIA_CHAIN_ID, FortAddress::ZERO));
+            Tag40::derive(raw, chain_id, contract_addr).to_base36()
+        }
+        "bytes40" => {
+            let mut b = [0u8; 40];
+            match run_idx {
+                0 => {}
+                1 => b.fill(0xff),
+                _ => rng.fill(&mut b),
+            }
+            encode_tag40_base36(&b)
+        }
+        "address" => {
+            let mut b = [0u8; 32];
+            match run_idx {
+                0 => {}
+                1 => b.fill(0xff),
+                _ => rng.fill(&mut b),
+            }
+            FortAddress(b).to_bech32m()
+        }
+        "tag32" => {
             let mut b = [0u8; 32];
             match run_idx {
                 0 => {}
@@ -772,8 +835,11 @@ mod tests {
             assert!(saw_neg, "{ty} fuzz generator must cover negative values");
         }
 
-        // Fixed bytes1..bytes32, dynamic bytes, string, arrays, tuples.
-        for ty in ["bytes1", "bytes4", "bytes20", "bytes32", "bytes", "string", "uint64[]", "tag32[2]"] {
+        // Fixed bytes1..bytes32, dynamic bytes, string, tag40, bytes40, address, arrays, tuples.
+        for ty in [
+            "bytes1", "bytes4", "bytes20", "bytes32", "bytes", "string", "tag40", "bytes40",
+            "address", "uint64[]", "tag40[]", "address[2]", "tag32[2]",
+        ] {
             for i in 0..6 {
                 let v = generate_fuzz_value(ty, i, &mut rng);
                 let mut out = Vec::new();

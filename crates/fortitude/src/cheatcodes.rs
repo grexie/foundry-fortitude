@@ -206,6 +206,7 @@ pub enum FortCheatcode {
     StartPrankWallet { seed: [u8; 32] },
     StopPrankWallet,
     DeriveCallerTag { seed: [u8; 32], target_contract: [u8; 32] },
+    DeriveCallerTag40 { seed: [u8; 32], target_contract: [u8; 32] },
     PrankCallerTag { tag: [u8; 32] },
     StartPrankCallerTag { tag: [u8; 32] },
     StopPrankCallerTag,
@@ -234,6 +235,20 @@ fn read_bytes32(data: &[u8], offset: usize) -> Result<[u8; 32]> {
     }
     let mut out = [0u8; 32];
     out.copy_from_slice(&data[offset..offset + 32]);
+    Ok(out)
+}
+
+fn read_tag40_raw32(data: &[u8], offset: usize) -> Result<[u8; 32]> {
+    if data.len() < offset + 40 {
+        bail!("cheatcode payload too short for tag40/bytes40 at offset {offset}");
+    }
+    let raw = &data[offset..offset + 32];
+    let cksum = &data[offset + 32..offset + 40];
+    if raw.iter().all(|&b| b == 0) && cksum.iter().any(|&b| b != 0) {
+        bail!("malformed zero tag40/bytes40 in cheatcode payload");
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(raw);
     Ok(out)
 }
 
@@ -278,16 +293,31 @@ pub fn decode_cheatcode(payload: &[u8]) -> Result<FortCheatcode> {
 
     if sel == fip4_selector("dealShielded(tag32,uint256)")
         || sel == fip4_selector("dealShielded(address,uint256)")
+        || sel == fip4_selector("dealShielded(bytes32,uint256)")
     {
         return Ok(FortCheatcode::DealShielded {
             account: read_bytes32(args, 0)?,
             amount: read_u128_from_u256_le(args, 32)?,
         });
     }
+    if sel == fip4_selector("dealShielded(tag40,uint256)")
+        || sel == fip4_selector("dealShielded(bytes40,uint256)")
+    {
+        return Ok(FortCheatcode::DealShielded {
+            account: read_tag40_raw32(args, 0)?,
+            amount: read_u128_from_u256_le(args, 40)?,
+        });
+    }
     if sel == fip4_selector("shieldedBalance(tag32)")
         || sel == fip4_selector("shieldedBalance(address)")
+        || sel == fip4_selector("shieldedBalance(bytes32)")
     {
         return Ok(FortCheatcode::ShieldedBalance { account: read_bytes32(args, 0)? });
+    }
+    if sel == fip4_selector("shieldedBalance(tag40)")
+        || sel == fip4_selector("shieldedBalance(bytes40)")
+    {
+        return Ok(FortCheatcode::ShieldedBalance { account: read_tag40_raw32(args, 0)? });
     }
     if sel == fip4_selector("prankWallet(bytes32)") || sel == fip4_selector("prankWallet(tag32)") {
         let seed = read_bytes32(args, 0)?;
@@ -318,15 +348,37 @@ pub fn decode_cheatcode(payload: &[u8]) -> Result<FortCheatcode> {
         let target_contract = read_bytes32(args, 32)?;
         return Ok(FortCheatcode::DeriveCallerTag { seed, target_contract });
     }
+    if sel == fip4_selector("deriveCallerTag40(bytes32,address)")
+        || sel == fip4_selector("deriveCallerTag40(bytes32,tag32)")
+    {
+        let seed = read_bytes32(args, 0)?;
+        if seed.iter().all(|&b| b == 0) {
+            bail!("deriveCallerTag40 seed cannot be all-zero");
+        }
+        let target_contract = read_bytes32(args, 32)?;
+        return Ok(FortCheatcode::DeriveCallerTag40 { seed, target_contract });
+    }
     if sel == fip4_selector("prankCallerTag(tag32)")
         || sel == fip4_selector("prankCallerTag(bytes32)")
+        || sel == fip4_selector("prankCallerTag(address)")
     {
         return Ok(FortCheatcode::PrankCallerTag { tag: read_bytes32(args, 0)? });
     }
+    if sel == fip4_selector("prankCallerTag(tag40)")
+        || sel == fip4_selector("prankCallerTag(bytes40)")
+    {
+        return Ok(FortCheatcode::PrankCallerTag { tag: read_tag40_raw32(args, 0)? });
+    }
     if sel == fip4_selector("startPrankCallerTag(tag32)")
         || sel == fip4_selector("startPrankCallerTag(bytes32)")
+        || sel == fip4_selector("startPrankCallerTag(address)")
     {
         return Ok(FortCheatcode::StartPrankCallerTag { tag: read_bytes32(args, 0)? });
+    }
+    if sel == fip4_selector("startPrankCallerTag(tag40)")
+        || sel == fip4_selector("startPrankCallerTag(bytes40)")
+    {
+        return Ok(FortCheatcode::StartPrankCallerTag { tag: read_tag40_raw32(args, 0)? });
     }
     if sel == fip4_selector("stopPrankCallerTag()") {
         return Ok(FortCheatcode::StopPrankCallerTag);
@@ -378,8 +430,14 @@ pub fn decode_cheatcode(payload: &[u8]) -> Result<FortCheatcode> {
             amount: read_u128_from_u256_le(args, 0)?,
         });
     }
-    if sel == fip4_selector("sponsorGas(tag32)") || sel == fip4_selector("sponsorGas(address)") {
+    if sel == fip4_selector("sponsorGas(tag32)")
+        || sel == fip4_selector("sponsorGas(address)")
+        || sel == fip4_selector("sponsorGas(bytes32)")
+    {
         return Ok(FortCheatcode::SponsorGas { sponsor: read_bytes32(args, 0)? });
+    }
+    if sel == fip4_selector("sponsorGas(tag40)") || sel == fip4_selector("sponsorGas(bytes40)") {
+        return Ok(FortCheatcode::SponsorGas { sponsor: read_tag40_raw32(args, 0)? });
     }
     if sel == fip4_selector("activeGasSponsor()") {
         return Ok(FortCheatcode::ActiveGasSponsor);

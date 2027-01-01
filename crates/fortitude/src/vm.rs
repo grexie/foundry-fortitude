@@ -11,7 +11,7 @@
 //! - Protocol V12 creator/copier-only `0x00000000` init guards and non-mutating `delegate-call`
 
 use crate::{
-    address::FortAddress,
+    address::{FortAddress, derive_tag40, verify_tag40},
     cheatcodes::{
         BLOCKS_PER_EPOCH, CheatcodeState, FortCheatcode, MS_PER_BLOCK, decode_cheatcode,
         is_fort_vm_address,
@@ -1532,6 +1532,12 @@ impl FortitudeVm {
                 let tag = derive_wallet_caller_tag(&seed, &target_contract, None);
                 Ok(tag.to_vec())
             }
+            FortCheatcode::DeriveCallerTag40 { seed, target_contract } => {
+                let raw = derive_wallet_caller_tag(&seed, &target_contract, None);
+                let chain_id = world.lock().unwrap().chain_id;
+                let tag40 = derive_tag40(raw, chain_id, FortAddress(target_contract));
+                Ok(tag40.to_vec())
+            }
             FortCheatcode::PrankCallerTag { tag } => {
                 world.lock().unwrap().cheatcodes.next_prank_tag = Some(tag);
                 Ok(Vec::new())
@@ -2177,6 +2183,55 @@ fn register_host_interfaces(linker: &mut Linker<StoreData>) -> wasmtime::Result<
             consume_host_fuel(&mut store, 50)?;
             Ok((store.data().frame.caller_tag.to_vec(),))
         })?;
+        inst.func_wrap("caller-tag40", |mut store, (): ()| -> wasmtime::Result<(Vec<u8>,)> {
+            consume_host_fuel(&mut store, 100)?;
+            let raw = store.data().frame.caller_tag;
+            let contract_addr = FortAddress(store.data().frame.contract_address);
+            let chain_id = store.data().world.lock().unwrap().chain_id;
+            Ok((derive_tag40(raw, chain_id, contract_addr).to_vec(),))
+        })?;
+        inst.func_wrap(
+            "verify-tag40",
+            |mut store, (tag, target_contract): (Vec<u8>, Vec<u8>)| -> wasmtime::Result<(bool,)> {
+                let upfront = host_copy_fuel(tag.len().saturating_add(target_contract.len()));
+                consume_host_fuel(&mut store, upfront.saturating_add(100))?;
+                let Ok(tag40): std::result::Result<[u8; 40], _> = tag.try_into() else {
+                    return Ok((false,));
+                };
+                let target = if target_contract.is_empty() {
+                    FortAddress(store.data().frame.contract_address)
+                } else if let Ok(arr) = <[u8; 32]>::try_from(target_contract) {
+                    FortAddress(arr)
+                } else {
+                    return Ok((false,));
+                };
+                let chain_id = store.data().world.lock().unwrap().chain_id;
+                Ok((verify_tag40(&tag40, chain_id, target),))
+            },
+        )?;
+        inst.func_wrap(
+            "derive-tag40",
+            |mut store,
+             (raw_tag, target_contract): (Vec<u8>, Vec<u8>)|
+             -> wasmtime::Result<(Vec<u8>,)> {
+                let upfront = host_copy_fuel(raw_tag.len().saturating_add(target_contract.len()));
+                consume_host_fuel(&mut store, upfront.saturating_add(100))?;
+                let raw32: [u8; 32] = raw_tag.try_into().map_err(|_| {
+                    wasmtime::Error::msg("derive-tag40: raw-tag must be exactly 32 bytes")
+                })?;
+                let target = if target_contract.is_empty() {
+                    FortAddress(store.data().frame.contract_address)
+                } else if let Ok(arr) = <[u8; 32]>::try_from(target_contract) {
+                    FortAddress(arr)
+                } else {
+                    return Err(wasmtime::Error::msg(
+                        "derive-tag40: target-contract must be empty or 32 bytes",
+                    ));
+                };
+                let chain_id = store.data().world.lock().unwrap().chain_id;
+                Ok((derive_tag40(raw32, chain_id, target).to_vec(),))
+            },
+        )?;
         inst.func_wrap("contract-address", |mut store, (): ()| -> wasmtime::Result<(Vec<u8>,)> {
             consume_host_fuel(&mut store, 50)?;
             Ok((store.data().frame.contract_address.to_vec(),))

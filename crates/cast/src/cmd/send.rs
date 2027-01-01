@@ -119,7 +119,7 @@ pub struct SendTxArgs {
     #[arg(long, value_name = "INDEX", env = "FORT_LEAF_INDEX")]
     leaf_index: Option<u64>,
 
-    /// Use contract-scoped pseudonym (`tag32`) instead of a fresh one-time caller tag on Fortitude.
+    /// Use contract-scoped pseudonym (`tag40` / `tag32`) instead of a fresh one-time caller tag on Fortitude.
     #[cfg(feature = "fortitude")]
     #[arg(long)]
     scoped: bool,

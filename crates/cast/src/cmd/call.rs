@@ -222,9 +222,9 @@ pub struct CallArgs {
     #[arg(long, value_name = "NETWORK")]
     pub network: Option<NetworkVariant>,
 
-    /// Optional 32-byte caller tag hex for Fortitude read-only calls.
+    /// Optional caller tag (`ft1...` Base36 `tag40` or 32-byte hex) for Fortitude read-only calls.
     #[cfg(feature = "fortitude")]
-    #[arg(long = "caller-tag", value_name = "HEX32")]
+    #[arg(long = "caller-tag", value_name = "TAG40_OR_HEX32")]
     pub caller_tag: Option<String>,
 }
 

@@ -35,8 +35,8 @@ use std::{
 
 /// Unified Protocol & Release identity for Anvil banner and `/status` (`Codex FOUNDRY-01`).
 pub const ANVIL_PROTOCOL_VERSION: u32 = 17;
-pub const ANVIL_VERSION: &str = "0.9.2";
-pub const ANVIL_MIN_SDK_VERSION: &str = "0.9.1";
+pub const ANVIL_VERSION: &str = "0.9.4";
+pub const ANVIL_MIN_SDK_VERSION: &str = "0.9.4";
 
 /// Base units per 1 FORT (`10^18`, matching Fortitude's 18-decimal native currency).
 pub const FORT_BASE_UNITS_PER_FORT: u128 = 1_000_000_000_000_000_000;
@@ -172,7 +172,7 @@ pub fn anvil_banner_lines(
         format!("    Version:    v{}", ANVIL_VERSION),
         format!("    Chain ID:   {} (Fortitude Local Simulation Devnet)", cfg.chain_id),
         format!(
-            "    Protocol:   V{} (WASI Preview 2 / FIP-4 / FIP-114 / FIP-115 / FIP-117 Deferred / FIP-118 ML-KEM-1024)",
+            "    Protocol:   V{} (WASI Preview 2 / FIP-4 tag40 / FIP-114 / FIP-115 / FIP-117 Deferred / FIP-118 ML-KEM-1024)",
             ANVIL_PROTOCOL_VERSION
         ),
         "    Mode:       simulation=true (instant local progress; no BFT quorum certificates)".to_string(),
@@ -265,12 +265,23 @@ async fn handle_call(State(st): State<DevnetState>, Json(v): Json<Value>) -> imp
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        Some(s) => match FortAddress::parse_contract_address(s) {
-            Ok(a) => a.0,
-            Err(_) => {
-                return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid `caller_tag_hex`" })));
+        Some(s) => {
+            if crate::address::Tag40::is_tag40_base36(s) {
+                match crate::address::Tag40::parse_strict(s) {
+                    Ok(t) => t.raw(),
+                    Err(_) => {
+                        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid `caller_tag_hex`" })));
+                    }
+                }
+            } else {
+                match FortAddress::parse_contract_address(s) {
+                    Ok(a) => a.0,
+                    Err(_) => {
+                        return (StatusCode::BAD_REQUEST, Json(json!({ "error": "invalid `caller_tag_hex`" })));
+                    }
+                }
             }
-        },
+        }
         None => [0u8; 32],
     };
 

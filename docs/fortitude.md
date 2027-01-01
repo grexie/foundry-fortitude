@@ -19,7 +19,7 @@ crates/fortitude (`foundry-fortitude` + `forlica-foundry-adapter`)
 ## Quickstart
 
 ```bash
-# Install Fortitude v0.9.0+ (`fort` and `forc`), then build this fork:
+# Install Fortitude v0.9.4+ (`fort` and `forc`), then build this fork:
 cargo install --path crates/fortitude --bin forlica-foundry-adapter
 cargo install --path crates/forge --bin forge
 cargo install --path crates/cast --bin cast
@@ -60,12 +60,13 @@ forge verify-contract fort1... src/Counter.for:Counter \
   --rpc-url maranaia
 
 # Interact via Cast
-cast sig --network fortitude "transfer(tag32,uint256)"
+cast sig --network fortitude "transfer(tag40,uint256)"
 cast call fort1... "totalSupply()(uint256)" --rpc-url maranaia
-# IMPORTANT: `tag32` parameters (e.g. FRC-20 recipients) are 32-byte contract-scoped pseudonyms
-# (`0x<64-hex>`), NEVER raw `fort1...` wallet addresses! Passing a `fort1...` address as `tag32`
-# is rejected to prevent permanently stranding funds.
-cast send fort1... "transfer(tag32,uint256)" 0x<recipient_contract_scoped_tag32> 1000 \
+# IMPORTANT: `tag40` parameters (e.g. FRC-20 recipients) are 40-byte contract-and-chain-bound
+# Base36 tags (`ft1...`, 65 chars), NEVER raw `fort1...` wallet addresses! Passing a `fort1...`
+# address or wrong-contract/wrong-chain `ft1...` tag as `tag40` is rejected both client-side and
+# on-chain by Solid VM `verify-tag40` to prevent permanently stranding funds.
+cast send fort1... "transfer(tag40,uint256)" ft1<recipient_contract_scoped_tag40> 1000 \
   --network fortitude \
   --rpc-url maranaia \
   --wallet deployer \
@@ -76,16 +77,16 @@ cast receipt 0x<tx-hash> --network fortitude --rpc-url maranaia
 ### Network Endpoints
 
 - **Mainnet (Chain 4134):** `https://rpc.mainnet.fortitude.grexie.com`
-- **Maranaia Testnet (Chain 4314):** `https://rpc.testnet-maranaia.fortitude.grexie.com`
+- **Maranaia Testnet (Chain 4314, `v0.9.4` genesis `9052935d74fd616017059ba7fc7b0806faef44e462da5f7f3a28db51668460ec`):** `https://rpc.testnet-maranaia.fortitude.grexie.com`
 - **Local Simulation Devnet:** `http://127.0.0.1:8545`
 
 ## Local Anvil Simulation Fidelity Disclosure
 
 `anvil --network fortitude` runs an **in-process local simulation devnet**, not a full consensus validator network:
 
-- `GET /status` and `anvil_nodeInfo` explicitly return `"simulation": true`, `"consensus_mode": "local_simulation"`, and `"finality_verified": false` (advertising Protocol `V17`, version `0.9.0`).
+- `GET /status` and `anvil_nodeInfo` explicitly return `"simulation": true`, `"consensus_mode": "local_simulation"`, and `"finality_verified": false` (advertising Protocol `V17`, version `0.9.4`).
 - `finalized_height` in local Anvil represents the simulated local block height only — **do not treat local Anvil `/status` responses as BFT/consensus finality guarantees**.
-- The local VM enforces production NIST FIPS 204/205 ML-DSA-65 / ML-DSA-87 / SLH-DSA verification, FIPS 203 ML-KEM-1024 (`FIP-118`, `forts3:`, `1,569`-byte custody envelopes), KoalaBear Poseidon2 hashing, Plonky3 FRI STARK verification (`FTL2ST02`/`FTL2PF02` & Mode B v2 context), `FIP-115` custody state-machine invariants, `FIP-117` deferred execution (`DEFERRED-001` Option 1 custody burn/refund), and EIP-2200/2929/3529 warm/cold storage gas schedules.
+- The local VM enforces production NIST FIPS 204/205 ML-DSA-65 / ML-DSA-87 / SLH-DSA verification, FIPS 203 ML-KEM-1024 (`FIP-118`, `forts3:`, `1,569`-byte custody envelopes), native `tag40` (`caller-tag40`, `verify-tag40`, `derive-tag40`), KoalaBear Poseidon2 hashing, Plonky3 FRI STARK verification (`FTL2ST02`/`FTL2PF02` & Mode B v3 context), `FIP-115` custody state-machine invariants, `FIP-117` deferred execution (`DEFERRED-001` Option 1 custody burn/refund), and EIP-2200/2929/3529 warm/cold storage gas schedules.
 
 ## External Compiler Protocol (`wasm32-wasip2`)
 
@@ -97,16 +98,16 @@ Foundry's external compiler adapter protocol (`crates/common/src/external_compil
 
 Available to Forlica test contracts via `lib/fort-std/src/Test.for` (intercepted at the canonical 32-byte Fortitude-native `FORT_VM_ADDRESS = SHA3-256("fort:foundry:vm:v1:") = 0x0b5579d431c734a07adc70517876916bdfdf36ed1b1fd48c09514f4e41dc24a8`):
 
-- `vm.dealShielded(tag32 account, uint256 amount)` / `vm.shieldedBalance(tag32 account)`
-- `vm.prankWallet(bytes32 seed)` / `vm.startPrankWallet(bytes32 seed)` / `vm.stopPrankWallet()` / `vm.deriveCallerTag(bytes32 seed, tag32 targetContract) -> tag32` *(recommended for multi-contract flows: derives a distinct contract-scoped KoalaBear Poseidon2 `caller-tag` per target contract)*
-- `vm.prankCallerTag(tag32 tag)` / `vm.startPrankCallerTag(tag32 tag)` / `vm.stopPrankCallerTag()` *(low-level single-contract raw override)*
+- `vm.dealShielded(address account, uint256 amount)` / `vm.shieldedBalance(address account)`
+- `vm.prankWallet(bytes32 seed)` / `vm.startPrankWallet(bytes32 seed)` / `vm.stopPrankWallet()` / `vm.deriveCallerTag40(bytes32 seed, address targetContract) -> bytes40` / `vm.deriveCallerTag(bytes32 seed, address targetContract) -> bytes32` *(recommended for multi-contract flows: derives a distinct contract-scoped KoalaBear Poseidon2 `tag40` per target contract)*
+- `vm.prankCallerTag(bytes32 tag)` / `vm.startPrankCallerTag(bytes32 tag)` / `vm.stopPrankCallerTag()` *(low-level single-contract raw override)*
 - `vm.expectNullifierSpent(bytes32 nullifier)` / `vm.spendNullifier(bytes32 nullifier)` / `vm.isNullifierSpent(bytes32)`
 - `vm.advanceEpoch(uint64 epochs)` / `vm.currentEpoch()` / `vm.warp(uint64 ms)` / `vm.roll(uint64 height)`
 - `vm.processDeferred()` / `vm.pendingDeferredCount()` *(Phase 0 `FIP-117` deferred execution control)*
 - `vm.expectShieldedDeposit(uint256 amount)` / `vm.attachShieldedValue(uint256 amount)`
-- `vm.sponsorGas(tag32 sponsor)` / `vm.activeGasSponsor()`
+- `vm.sponsorGas(address sponsor)` / `vm.activeGasSponsor()`
 - `vm.expectStateRoot(bytes32 expectedRoot)` / `vm.stateRoot()`
 - `vm.expectRevert()` / `vm.expectRevertWithReason(string reason)`
-- `vm.deployArtifact(string artifactName, bytes initArgs) -> tag32`
+- `vm.deployArtifact(string artifactName, bytes initArgs) -> address`
 
 Full documentation: https://fortitude.grexie.com/forlica/foundry-fortitude.md

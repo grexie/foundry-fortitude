@@ -1276,21 +1276,21 @@ contract Receiver {
     let prank_dir = tempfile::tempdir().unwrap();
     scaffold_forlica_project(prank_dir.path(), false).unwrap();
     let prank_test = r#"
-pragma forlica ^0.8.4;
+pragma forlica ^0.9.0;
 
 import "../lib/fort-std/src/Test.for";
 import "../src/Counter.for";
 
 interface ICounter {
     function increment() external;
-    function lastCaller() external view returns (tag32);
+    function lastCaller() external view returns (tag40);
 }
 
 contract WalletPrankTest is FortTest {
     ICounter internal c1;
     ICounter internal c2;
-    tag32 internal a1;
-    tag32 internal a2;
+    address internal a1;
+    address internal a2;
 
     function setUp() external {
         bytes memory initArgs = abi.encodePacked(uint256(1));
@@ -1302,8 +1302,8 @@ contract WalletPrankTest is FortTest {
 
     function testStartPrankWalletIsContractScoped() external {
         bytes32 seed = bytes32(0x7777777777777777777777777777777777777777777777777777777777777777);
-        tag32 t1 = vm.deriveCallerTag(seed, a1);
-        tag32 t2 = vm.deriveCallerTag(seed, a2);
+        bytes40 t1 = vm.deriveCallerTag40(seed, a1);
+        bytes40 t2 = vm.deriveCallerTag40(seed, a2);
         require(t1 != t2, "derived tags must differ per contract");
 
         vm.startPrankWallet(seed);
@@ -1311,12 +1311,12 @@ contract WalletPrankTest is FortTest {
         c2.increment();
         vm.stopPrankWallet();
 
-        assertEqTag(c1.lastCaller(), t1);
-        assertEqTag(c2.lastCaller(), t2);
+        assertEqTag40(c1.lastCaller(), t1);
+        assertEqTag40(c2.lastCaller(), t2);
     }
 
     function testFailStartPrankCallerTagRejectsCrossContractReuse() external {
-        tag32 raw = tag32(0x1111111111111111111111111111111111111111111111111111111111111111);
+        bytes32 raw = bytes32(0x1111111111111111111111111111111111111111111111111111111111111111);
         vm.startPrankCallerTag(raw);
         c1.increment();
         // Calling a second distinct contract with the same raw caller tag MUST revert!
@@ -1437,17 +1437,23 @@ fn foundry_007_and_grok_002_fort_cli_argv_and_wallet_resolution() {
     }
 }
 
-/// Covers Adv FOUNDRY-008:
-/// Strict `tag32` (rejects raw `fort1...` and 20-byte EVM hex), strict `bool`, exact `bytesN`,
-/// trailing bytes rejection, and recursive FIP-4 array/tuple canonicalization & encoding.
+/// Covers Adv FOUNDRY-008 + v0.9.4 `tag40`/`bytes40`/`address`:
+/// Strict `tag40`/`tag32` (rejects raw `fort1...` and 20-byte EVM hex), canonical `address`
+/// (`fort1...`), strict `bool`, exact `bytesN`, trailing bytes rejection, and recursive FIP-4
+/// array/tuple canonicalization & encoding.
 #[test]
 fn foundry_008_strict_tag32_bool_bytesn_trailing_bytes_and_array_abi() {
     let bech = FortAddress([0xABu8; 32]).to_bech32m();
     let mut out = Vec::new();
     assert!(encode_value("tag32", &bech, false, &mut out).is_err());
-    assert!(encode_value("address", &bech, false, &mut out).is_err());
+    assert!(encode_value("tag40", &bech, false, &mut out).is_err());
+    assert!(encode_value("bytes40", &bech, false, &mut out).is_err());
     assert!(
         encode_value("tag32", "0x1111111111111111111111111111111111111111", false, &mut out)
+            .is_err()
+    );
+    assert!(
+        encode_value("address", "0x1111111111111111111111111111111111111111", false, &mut out)
             .is_err()
     );
 
@@ -1457,12 +1463,12 @@ fn foundry_008_strict_tag32_bool_bytesn_trailing_bytes_and_array_abi() {
     assert!(decode_returns(&["uint64".into()], &[1, 0, 0, 0, 0, 0, 0, 0, 0xff]).is_err());
 
     let sig = ParsedSignature::parse("batch(uint64[],address[])").unwrap();
-    assert_eq!(sig.canonical_forlica_signature(), "batch(u64[],tag32[])");
-    let tag_hex = format!("0x{}", hex::encode([0x55u8; 32]));
-    let payload = encode_call(&sig, &["[1,2,3]".into(), format!("[{tag_hex}]")]).unwrap();
+    assert_eq!(sig.canonical_forlica_signature(), "batch(u64[],address[])");
+    let addr_bech = FortAddress([0x55u8; 32]).to_bech32m();
+    let payload = encode_call(&sig, &["[1,2,3]".into(), format!("[{addr_bech}]")]).unwrap();
     assert_eq!(
-        decode_returns(&["uint64[]".into(), "tag32[]".into()], &payload[4..]).unwrap(),
-        vec!["[1, 2, 3]", &format!("[{tag_hex}]")]
+        decode_returns(&["uint64[]".into(), "address[]".into()], &payload[4..]).unwrap(),
+        vec!["[1, 2, 3]", &format!("[{addr_bech}]")]
     );
 }
 
@@ -2290,10 +2296,10 @@ contract SilentCallee {
     let cheat_dir = tempfile::tempdir().unwrap();
     scaffold_forlica_project(cheat_dir.path(), false).unwrap();
     let helper_src = r#"
-pragma forlica ^0.8.4;
+pragma forlica ^0.9.0;
 
 contract RevertAndVault {
-    tag32 public lastSender;
+    tag40 public lastSender;
     uint128 public lastAccepted;
 
     function boom() external {
@@ -2308,36 +2314,39 @@ contract RevertAndVault {
 "#;
     fs::write(cheat_dir.path().join("src/RevertAndVault.for"), helper_src).unwrap();
     let cheat_test = r#"
-pragma forlica ^0.8.4;
+pragma forlica ^0.9.0;
 
 import "../lib/fort-std/src/Test.for";
 
 interface IRevertAndVault {
     function boom() external;
     function record() external;
-    function lastSender() external view returns (tag32);
+    function lastSender() external view returns (tag40);
     function lastAccepted() external view returns (uint128);
 }
 
 contract CheatcodeRollbackTest is FortTest {
     IRevertAndVault internal target;
+    address internal targetAddr;
 
     function setUp() external {
         bytes memory empty;
-        tag32 addr = vm.deployArtifact("RevertAndVault", empty);
+        address addr = vm.deployArtifact("RevertAndVault", empty);
+        targetAddr = addr;
         target = IRevertAndVault(addr);
     }
 
     function testOneShotPrankAndValueNotResurrectedAfterExpectedRevert() external {
-        tag32 alice = tag32(0x1111111111111111111111111111111111111111111111111111111111111111);
-        vm.prankCallerTag(alice);
+        bytes32 aliceRaw = bytes32(0x1111111111111111111111111111111111111111111111111111111111111111);
+        bytes40 aliceTag = tag40.forContract(aliceRaw, targetAddr);
+        vm.prankCallerTag(aliceRaw);
         vm.attachShieldedValue(77);
         vm.expectRevert();
         target.boom();
 
         // Next call MUST NOT inherit the already-consumed prank or attached value!
         target.record();
-        require(target.lastSender() != alice, "prankCallerTag resurrected after expected revert!");
+        require(target.lastSender() != aliceTag, "prankCallerTag resurrected after expected revert!");
         assertEq(uint256(target.lastAccepted()), 0);
     }
 }
@@ -4705,4 +4714,325 @@ contract VerifyMeta {
         send_err.is_err(),
         "FOUNDRY-004: cast_send_fortitude MUST fail closed when /status fails and chain_id is None"
     );
+}
+
+/// Regression test for Fortitude `v0.9.4` native `tag40` (`ft1...` Base36) / `bytes40` / `address`,
+/// canonical FRC-165 interface IDs, and final Maranaia `Chain 4314` genesis hash.
+#[tokio::test]
+async fn v094_tag40_vm_enforcement_frc165_and_maranaia_genesis_hash() {
+    use foundry_fortitude::{
+        MARANAIA_GENESIS_HASH_HEX,
+        abi::{
+            IFRC20_INTERFACE_ID, IFRC20_PUSH_INTERFACE_ID, IFRC20_RECEIVER_INTERFACE_ID,
+            SEL_FRC20_BALANCE_OF, SEL_FRC20_TRANSFER, encode_call_for_contract,
+        },
+        address::Tag40,
+    };
+
+    assert_eq!(
+        MARANAIA_GENESIS_HASH_HEX,
+        "9052935d74fd616017059ba7fc7b0806faef44e462da5f7f3a28db51668460ec"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let token_src = r#"
+pragma forlica ^0.9.0;
+
+interface IFRC165 {
+    function supportsInterface(bytes4 interfaceId) external view returns (bool);
+}
+
+interface IFRC20 {
+    event Transfer(tag40 indexed from, tag40 indexed to, uint256 value);
+    event Approval(tag40 indexed owner, tag40 indexed spender, uint256 value);
+    function name() external view returns (string memory);
+    function symbol() external view returns (string memory);
+    function decimals() external view returns (uint8);
+    function iconUrl() external view returns (string memory);
+    function totalSupply() external view returns (uint256);
+    function balanceOf(tag40 owner) external view returns (uint256);
+    function transfer(tag40 to, uint256 amount) external returns (bool);
+    function approve(tag40 spender, uint256 amount) external returns (bool);
+    function allowance(tag40 owner, tag40 spender) external view returns (uint256);
+    function transferFrom(tag40 from, tag40 to, uint256 amount) external returns (bool);
+}
+
+interface IFRC20Receiver {
+    function onFRC20Received(bytes40 from, uint256 amount, bytes memory data) external returns (bytes4);
+}
+
+interface IFRC20Push {
+    function transferAndCall(address to, uint256 amount, bytes memory data) external returns (bool);
+}
+
+contract Tag40Token is IFRC20, IFRC20Push, IFRC165 {
+    bytes4 private constant OK = bytes4(0x150b7a02);
+    string public name;
+    string public symbol;
+    uint8 public decimals;
+    string public iconUrl;
+    uint256 public totalSupply;
+    mapping(tag40 => uint256) public balanceOf;
+    mapping(tag40 => mapping(tag40 => uint256)) public allowance;
+
+    constructor(tag40 holder, uint256 supply) {
+        name = "Tag40";
+        symbol = "T40";
+        decimals = 18;
+        iconUrl = "";
+        totalSupply = supply;
+        balanceOf[holder] = supply;
+    }
+
+    function transfer(tag40 to, uint256 amount) external returns (bool) {
+        require(to != tag40(0) && balanceOf[msg.sender] >= amount, "bal");
+        balanceOf[msg.sender] -= amount;
+        balanceOf[to] += amount;
+        emit Transfer(msg.sender, to, amount);
+        return true;
+    }
+
+    function approve(tag40 spender, uint256 amount) external returns (bool) {
+        allowance[msg.sender][spender] = amount;
+        emit Approval(msg.sender, spender, amount);
+        return true;
+    }
+
+    function transferFrom(tag40 from, tag40 to, uint256 amount) external returns (bool) {
+        require(allowance[from][msg.sender] >= amount && balanceOf[from] >= amount, "bal");
+        allowance[from][msg.sender] -= amount;
+        balanceOf[from] -= amount;
+        balanceOf[to] += amount;
+        emit Transfer(from, to, amount);
+        return true;
+    }
+
+    function transferAndCall(address to, uint256 amount, bytes memory data) external returns (bool) {
+        require(to != address(0) && balanceOf[msg.sender] >= amount, "bal");
+        tag40 toTag = tag40.forSelf(to);
+        balanceOf[msg.sender] -= amount;
+        balanceOf[toTag] += amount;
+        require(IFRC20Receiver(to).onFRC20Received(bytes40(msg.sender), amount, data) == OK, "rej");
+        return true;
+    }
+}
+"#;
+    let recv_src = r#"
+pragma forlica ^0.9.0;
+
+interface IFRC165 {
+    function supportsInterface(bytes4 interfaceId) external view returns (bool);
+}
+
+interface IFRC20Receiver {
+    function onFRC20Received(bytes40 from, uint256 amount, bytes memory data) external returns (bytes4);
+}
+
+contract Tag40Receiver is IFRC20Receiver, IFRC165 {
+    bytes public lastFrom;
+    uint256 public lastAmount;
+
+    function onFRC20Received(bytes40 from, uint256 amount, bytes memory) external returns (bytes4) {
+        lastFrom = abi.encode(from);
+        lastAmount = amount;
+        return bytes4(0x150b7a02);
+    }
+}
+"#;
+
+    let token_c = compile_inline(dir.path(), "src/Tag40Token.for", token_src, "Tag40Token");
+    let recv_c = compile_inline(dir.path(), "src/Tag40Receiver.for", recv_src, "Tag40Receiver");
+
+    // Verify compiled FRC-165 interface IDs match canonical v0.9.4 constants
+    assert!(
+        token_c
+            .abi
+            .interface_ids
+            .iter()
+            .any(|(n, id)| n == "IFRC20" && id == &format!("0x{}", hex::encode(IFRC20_INTERFACE_ID)))
+    );
+    assert!(
+        token_c.abi.interface_ids.iter().any(|(n, id)| n == "IFRC20Push"
+            && id == &format!("0x{}", hex::encode(IFRC20_PUSH_INTERFACE_ID)))
+    );
+    assert!(
+        recv_c.abi.interface_ids.iter().any(|(n, id)| n == "IFRC20Receiver"
+            && id == &format!("0x{}", hex::encode(IFRC20_RECEIVER_INTERFACE_ID)))
+    );
+
+    let vm = FortitudeVm::new().unwrap();
+    let world = Arc::new(Mutex::new(WorldState::new()));
+    let chain_id = world.lock().unwrap().chain_id;
+    let deployer = [0x11u8; 32];
+    let bob_raw = [0x22u8; 32];
+    let salt_tok = [0x01u8; 32];
+    let code_hash_tok = sha3_256(&token_c.component_wasm);
+    let pred_tok = FortAddress::derive_contract(&deployer, &salt_tok, &code_hash_tok);
+
+    let alice_tag = Tag40::derive(deployer, chain_id, pred_tok);
+    let bob_tag = Tag40::derive(bob_raw, chain_id, pred_tok);
+    let wrong_contract_tag = Tag40::derive(bob_raw, chain_id, FortAddress([0xEEu8; 32]));
+    let wrong_chain_tag = Tag40::derive(bob_raw, 4134, pred_tok);
+
+    let mut init_tok = vec![0u8; 4];
+    encode_value("tag40", &alice_tag.to_base36(), false, &mut init_tok).unwrap();
+    encode_value("uint256", "1000", false, &mut init_tok).unwrap();
+
+    let (tok_addr, _, init_res) = vm
+        .deploy_contract(
+            world.clone(),
+            deployer,
+            salt_tok,
+            token_c.component_wasm,
+            Some(init_tok),
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+    assert_eq!(tok_addr, pred_tok);
+    assert!(matches!(init_res, Some(ExecOutcome::Success { .. })));
+
+    let (recv_addr, _, _) = vm
+        .deploy_contract(
+            world.clone(),
+            deployer,
+            [0x02u8; 32],
+            recv_c.component_wasm,
+            None,
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+
+    let xfer_sig = ParsedSignature::parse("transfer(tag40,uint256)(bool)").unwrap();
+    assert_eq!(xfer_sig.selector(), SEL_FRC20_TRANSFER);
+
+    // Wrong-contract and wrong-chain tag40 MUST revert on-chain inside FortitudeVm
+    for bad_tag in [wrong_contract_tag, wrong_chain_tag] {
+        let bad_pl = encode_call(&xfer_sig, &[bad_tag.to_base36(), "100".into()]).unwrap();
+        let res = vm
+            .execute_call(
+                world.clone(),
+                CallFrame {
+                    contract_address: tok_addr.0,
+                    caller_tag: deployer,
+                    disclosed_value: None,
+                    attached_value_commitment: [0u8; 32],
+                    is_static: false,
+                    depth: 0,
+                },
+                bad_pl,
+                DEFAULT_TEST_FUEL,
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(res, ExecOutcome::Reverted { .. }),
+            "wrong-contract/chain tag40 MUST revert on-chain, got {res:?}"
+        );
+    }
+
+    // Valid tag40 transfer succeeds
+    let ok_pl = encode_call_for_contract(
+        &xfer_sig,
+        &[bob_tag.to_base36(), "250".into()],
+        chain_id,
+        tok_addr,
+    )
+    .unwrap();
+    let ok_res = vm
+        .execute_call(
+            world.clone(),
+            CallFrame {
+                contract_address: tok_addr.0,
+                caller_tag: deployer,
+                disclosed_value: None,
+                attached_value_commitment: [0u8; 32],
+                is_static: false,
+                depth: 0,
+            },
+            ok_pl,
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(ok_res, ExecOutcome::Success { .. }));
+
+    // balanceOf(tag40) returns 250 for Bob
+    let bal_sig = ParsedSignature::parse("balanceOf(tag40)(uint256)").unwrap();
+    assert_eq!(bal_sig.selector(), SEL_FRC20_BALANCE_OF);
+    let bal_pl = encode_call_for_contract(&bal_sig, &[bob_tag.to_base36()], chain_id, tok_addr).unwrap();
+    let bal_res = vm
+        .execute_call(
+            world.clone(),
+            CallFrame {
+                contract_address: tok_addr.0,
+                caller_tag: deployer,
+                disclosed_value: None,
+                attached_value_commitment: [0u8; 32],
+                is_static: true,
+                depth: 0,
+            },
+            bal_pl,
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+    match bal_res {
+        ExecOutcome::Success { output, .. } => {
+            assert_eq!(decode_returns(&["uint256".into()], &output).unwrap(), vec!["250"]);
+        }
+        other => panic!("balanceOf failed: {other:?}"),
+    }
+
+    // transferAndCall(address,uint256,bytes) -> onFRC20Received(bytes40,uint256,bytes)
+    let push_sig = ParsedSignature::parse("transferAndCall(address,uint256,bytes)(bool)").unwrap();
+    let push_pl = encode_call(
+        &push_sig,
+        &[recv_addr.to_bech32m(), "150".into(), "0xdeadbeef".into()],
+    )
+    .unwrap();
+    let push_res = vm
+        .execute_call(
+            world.clone(),
+            CallFrame {
+                contract_address: tok_addr.0,
+                caller_tag: deployer,
+                disclosed_value: None,
+                attached_value_commitment: [0u8; 32],
+                is_static: false,
+                depth: 0,
+            },
+            push_pl,
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(push_res, ExecOutcome::Success { .. }));
+
+    let last_from_res = vm
+        .execute_call(
+            world.clone(),
+            CallFrame {
+                contract_address: recv_addr.0,
+                caller_tag: deployer,
+                disclosed_value: None,
+                attached_value_commitment: [0u8; 32],
+                is_static: true,
+                depth: 0,
+            },
+            fip4_selector("lastFrom()").to_vec(),
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+    match last_from_res {
+        ExecOutcome::Success { output, .. } => {
+            let decoded = decode_returns(&["bytes".into()], &output).unwrap();
+            let raw_hex = decoded[0].strip_prefix("0x").unwrap();
+            let raw_bytes = hex::decode(raw_hex).unwrap();
+            assert_eq!(raw_bytes.as_slice(), alice_tag.0.as_slice());
+        }
+        other => panic!("lastFrom failed: {other:?}"),
+    }
 }
