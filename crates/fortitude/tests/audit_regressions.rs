@@ -1550,13 +1550,13 @@ fn foundry_009_compiler_sha256_pin_adapter_cache_invalidation_and_strict_version
 /// - Local Anvil `/status` and `anvil_nodeInfo` explicitly disclose `simulation: true`,
 ///   `consensus_mode: "local_simulation"`, `finality_verified: false`.
 /// - Local Anvil credits dev accounts with `balance * 10^18` base units.
-/// - Local Anvil `/deploy` enforces `MAX_DEPLOY_CODE_BYTES = 65_536`.
+/// - Local Anvil `/deploy` enforces `MAX_DEPLOY_CODE_BYTES = 131_072` (128 KiB on Protocol V18).
 #[tokio::test]
 async fn foundry_010_and_codex_6_3_001_anvil_simulation_disclosure_1e18_scaling_code_cap_and_https()
 {
     assert_eq!(MAINNET_RPC_URL, "https://rpc.mainnet.fortitude.grexie.com");
     assert_eq!(FORT_BASE_UNITS_PER_FORT, 1_000_000_000_000_000_000u128);
-    assert_eq!(MAX_DEPLOY_CODE_BYTES, 65_536);
+    assert_eq!(MAX_DEPLOY_CODE_BYTES, 131_072);
 
     assert!(validate_fortscan_url("http://evil.example/api").is_err());
     assert!(validate_fortscan_url("https://fortscan.fortitude.grexie.com").is_ok());
@@ -1606,7 +1606,7 @@ async fn foundry_010_and_codex_6_3_001_anvil_simulation_disclosure_1e18_scaling_
     assert_eq!(rpc_info["result"]["consensusMode"], json!("local_simulation"));
     assert_eq!(rpc_info["result"]["finalityVerified"], json!(false));
 
-    // 4. Oversized WASM (> 65_536 bytes) rejected on /deploy (Adv FOUNDRY-010).
+    // 4. Oversized WASM (> 131_072 bytes on Protocol V18) rejected on /deploy (Adv FOUNDRY-010).
     let oversized = vec![0u8; MAX_DEPLOY_CODE_BYTES + 1];
     let deploy_resp = client
         .post(format!("{base}/deploy"))
@@ -1617,8 +1617,8 @@ async fn foundry_010_and_codex_6_3_001_anvil_simulation_disclosure_1e18_scaling_
     assert_eq!(deploy_resp.status(), reqwest::StatusCode::BAD_REQUEST);
     let err_json: Value = deploy_resp.json().await.unwrap();
     assert!(
-        err_json["error"].as_str().unwrap().contains("65536"),
-        "expected 65536 byte cap message, got {err_json}"
+        err_json["error"].as_str().unwrap().contains("131072"),
+        "expected 131072 byte cap message, got {err_json}"
     );
 
     server.abort();
@@ -4119,19 +4119,19 @@ async fn w4_m3_foundry_003_005_006_007_008_and_codex_01() {
     assert!(!is_loopback_url("https://127.0.0.1.evil.example:8545"));
     assert!(validate_rpc_url("https://user:pass@127.0.0.1:8545").is_err());
 
-    // Codex FOUNDRY-01: banner, anvil_status_json & /status share V17 and ANVIL_VERSION.
+    // Codex FOUNDRY-01: banner, anvil_status_json & /status share V18 and ANVIL_VERSION.
     let cfg = FortAnvilConfig { port: 0, chain_id: 4314, ..Default::default() };
     let (router, world_arc, dev_accounts) = build_fortitude_anvil_router(&cfg).unwrap();
     let banner = anvil_banner_lines(&cfg, &dev_accounts, "127.0.0.1:8545".parse().unwrap()).join("\n");
     assert!(
         banner.contains(&format!("v{ANVIL_VERSION}"))
             && !banner.contains("0.9.0-rc1")
-            && banner.contains("V17")
+            && banner.contains("V18")
     );
     {
         let w = world_arc.lock().unwrap();
         let st_direct = anvil_status_json(cfg.chain_id, &w);
-        assert_eq!(st_direct["protocol_version"], 17);
+        assert_eq!(st_direct["protocol_version"], 18);
         assert_eq!(st_direct["version"], ANVIL_VERSION);
     }
 
@@ -4147,7 +4147,7 @@ async fn w4_m3_foundry_003_005_006_007_008_and_codex_01() {
         client.get(format!("{base}/status")).send().await.unwrap().json().await.unwrap();
     assert_eq!(st_json["version"], ANVIL_VERSION);
     assert_eq!(st_json["protocol_version"], ANVIL_PROTOCOL_VERSION);
-    assert_eq!(st_json["protocol_version"], 17);
+    assert_eq!(st_json["protocol_version"], 18);
 
     // 3. FOUNDRY-005: FIP-100 minimum deploy & call fees (creator_init adds +40 metadata bytes).
     assert_eq!(fip100_min_deploy_fee(10_000, false), 250_000_000_000 + 10_000_000_000);
@@ -4731,7 +4731,7 @@ async fn v094_tag40_vm_enforcement_frc165_and_maranaia_genesis_hash() {
 
     assert_eq!(
         MARANAIA_GENESIS_HASH_HEX,
-        "9052935d74fd616017059ba7fc7b0806faef44e462da5f7f3a28db51668460ec"
+        "c75bd28546165c461e1d2d49f44cfd314a4e84cbd72f27852d20c3012bd5f5c7"
     );
 
     let dir = tempfile::tempdir().unwrap();
@@ -5034,5 +5034,310 @@ contract Tag40Receiver is IFRC20Receiver, IFRC165 {
             assert_eq!(raw_bytes.as_slice(), alice_tag.0.as_slice());
         }
         other => panic!("lastFrom failed: {other:?}"),
+    }
+}
+
+/// Regression test for Fortitude `v0.9.5` (Protocol `V18`):
+/// - `ANVIL_PROTOCOL_VERSION == 18`, `ANVIL_VERSION == "0.9.5"`, `ANVIL_MIN_SDK_VERSION == "0.9.5"`,
+///   `MAX_DEPLOY_CODE_BYTES == 131_072`, `MAX_DELEGATE_PAYLOAD_BYTES == 524_288`, and
+///   `MARANAIA_GENESIS_HASH_HEX`.
+/// - `FORTCODE` read-only code-hash query on `L1_SPONSOR_REG` via both `staticCall` and
+///   `callContract` (deployed contract hash, undeployed zero hash, value rejection, and
+///   non-`FORTCODE` `staticCall` rejection).
+/// - `delegatecall` forwarding > 64 KiB (70 KiB) payloads under Protocol V18's 512 KiB cap.
+#[tokio::test]
+async fn v095_v18_fortcode_query_and_512kib_delegate_payload_cap() {
+    use foundry_fortitude::{
+        MAINNET_CHAIN_ID, MARANAIA_ALLOCATIONS_ROOT_HEX, MARANAIA_CHAIN_ID,
+        MARANAIA_GENESIS_HASH_HEX,
+        anvil::ANVIL_MIN_SDK_VERSION,
+        bug_bounty_proxy_address_for_chain,
+        crypto::{MAX_DELEGATE_PAYLOAD_BYTES, l1_sponsor_registry_address},
+        grexie_authority_registry_address_for_chain,
+    };
+
+    assert_eq!(ANVIL_PROTOCOL_VERSION, 18);
+    assert_eq!(ANVIL_VERSION, "0.9.5");
+    assert_eq!(ANVIL_MIN_SDK_VERSION, "0.9.5");
+    assert_eq!(MAX_DEPLOY_CODE_BYTES, 131_072);
+    assert_eq!(MAX_DELEGATE_PAYLOAD_BYTES, 524_288);
+    assert_eq!(
+        MARANAIA_GENESIS_HASH_HEX,
+        "c75bd28546165c461e1d2d49f44cfd314a4e84cbd72f27852d20c3012bd5f5c7"
+    );
+    assert_eq!(
+        MARANAIA_ALLOCATIONS_ROOT_HEX,
+        "4f415fce0b83400ea5f98136779969e00de39e0bc4a63133177c9ebaf0995dc8"
+    );
+    assert_eq!(
+        grexie_authority_registry_address_for_chain(MAINNET_CHAIN_ID).to_bech32m(),
+        "fort12wvfpwlpfy7xt8cq4444jwk3y0xj4k5s208mrdm4hyl5a6rj7qqsdjjz5c"
+    );
+    assert_eq!(
+        grexie_authority_registry_address_for_chain(MARANAIA_CHAIN_ID).to_bech32m(),
+        "fort19x42eyx3wuur2sk8p5a32h8dzxva76k5nstjylprpz8jlnam8fwsqm2jm8"
+    );
+    assert_eq!(
+        bug_bounty_proxy_address_for_chain(MAINNET_CHAIN_ID).to_bech32m(),
+        "fort1ja9y5gvgepeukplu5p9s2lwfag47m57u9erugzt69tzsswwcjtjq5a5g96"
+    );
+    assert_eq!(
+        bug_bounty_proxy_address_for_chain(MARANAIA_CHAIN_ID).to_bech32m(),
+        "fort14u9kp22prsuqd2q6vrau5dpfpvd4du896ypn5rccmsuq9dezds5seykwre"
+    );
+    assert_eq!(
+        hex::encode(l1_sponsor_registry_address()),
+        "06e1b3bcad723b6dc1ac0fdd62184577f3996f9c8144bb19e163c2ea8317b627"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let probe_src = r#"
+pragma forlica ^0.9.0;
+
+contract V18Probe {
+    function _l1() internal pure returns (address) {
+        return address(bytes32(0x06e1b3bcad723b6dc1ac0fdd62184577f3996f9c8144bb19e163c2ea8317b627));
+    }
+
+    function queryCodeHashStatic(address target) external view returns (bytes32) {
+        bytes memory rt = staticCall(_l1(), abi.encodePacked("FORTCODE", target));
+        require(rt.length == 32, "bad FORTCODE len");
+        return abi.decode(rt, (bytes32));
+    }
+
+    function queryCodeHashCall(address target) external returns (bytes32) {
+        bytes memory rt = callContract(_l1(), abi.encodePacked("FORTCODE", target), 0);
+        require(rt.length == 32, "bad FORTCODE len");
+        return abi.decode(rt, (bytes32));
+    }
+
+    function queryCodeHashWithValue(address target) external returns (bytes32) {
+        bytes memory rt = callContract(_l1(), abi.encodePacked("FORTCODE", target), 1);
+        return abi.decode(rt, (bytes32));
+    }
+
+    function queryBadL1Static() external view returns (bytes memory) {
+        return staticCall(_l1(), abi.encodePacked("FORT103F", bytes32(0)));
+    }
+}
+
+contract LargeEchoImpl {
+    fallback() external returns (bytes memory) {
+        return abi.encode(msg.data.length);
+    }
+}
+
+contract LargeDelegateProxy {
+    bytes32 public impl;
+
+    constructor(address initialImpl) {
+        impl = bytes32(initialImpl);
+    }
+
+    fallback() external returns (bytes memory) {
+        return delegatecall(impl, msg.data);
+    }
+}
+"#;
+    let probe_c = compile_inline(dir.path(), "src/V18Probe.for", probe_src, "V18Probe");
+    let echo_c = compile_inline(dir.path(), "src/V18Probe.for", probe_src, "LargeEchoImpl");
+    let proxy_c = compile_inline(dir.path(), "src/V18Probe.for", probe_src, "LargeDelegateProxy");
+
+    let vm = FortitudeVm::new().unwrap();
+    let world = Arc::new(Mutex::new(WorldState::new()));
+    let deployer = [0x18u8; 32];
+
+    let (probe_addr, probe_hash, _) = vm
+        .deploy_contract(
+            world.clone(),
+            deployer,
+            [1u8; 32],
+            probe_c.component_wasm,
+            None,
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+    let (echo_addr, echo_hash, _) = vm
+        .deploy_contract(
+            world.clone(),
+            deployer,
+            [2u8; 32],
+            echo_c.component_wasm,
+            None,
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+    let mut proxy_init = foundry_fortitude::crypto::INIT_SELECTOR.to_vec();
+    proxy_init.extend_from_slice(&echo_addr.0);
+    let (proxy_addr, _, proxy_init_out) = vm
+        .deploy_contract(
+            world.clone(),
+            deployer,
+            [3u8; 32],
+            proxy_c.component_wasm,
+            Some(proxy_init),
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(proxy_init_out, Some(ExecOutcome::Success { .. })));
+
+    // 1. FORTCODE staticCall returns exact deployed code_hash.
+    let q_static = ParsedSignature::parse("queryCodeHashStatic(address)(bytes32)").unwrap();
+    let pl_deployed = encode_call(&q_static, &[echo_addr.to_bech32m()]).unwrap();
+    let res = vm
+        .execute_call(
+            world.clone(),
+            CallFrame {
+                contract_address: probe_addr.0,
+                caller_tag: deployer,
+                disclosed_value: None,
+                attached_value_commitment: [0u8; 32],
+                is_static: true,
+                depth: 0,
+            },
+            pl_deployed,
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+    match res {
+        ExecOutcome::Success { output, .. } => assert_eq!(output.as_slice(), echo_hash.as_slice()),
+        other => panic!("FORTCODE staticCall for deployed contract failed: {other:?}"),
+    }
+
+    // 2. FORTCODE staticCall for undeployed address returns 32 zero bytes.
+    let undeployed = FortAddress([0xeeu8; 32]);
+    let pl_empty = encode_call(&q_static, &[undeployed.to_bech32m()]).unwrap();
+    let res_empty = vm
+        .execute_call(
+            world.clone(),
+            CallFrame {
+                contract_address: probe_addr.0,
+                caller_tag: deployer,
+                disclosed_value: None,
+                attached_value_commitment: [0u8; 32],
+                is_static: true,
+                depth: 0,
+            },
+            pl_empty,
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+    match res_empty {
+        ExecOutcome::Success { output, .. } => assert_eq!(output.as_slice(), &[0u8; 32]),
+        other => panic!("FORTCODE staticCall for undeployed contract failed: {other:?}"),
+    }
+
+    // 3. FORTCODE callContract with value=0 returns exact deployed code_hash.
+    let q_call = ParsedSignature::parse("queryCodeHashCall(address)(bytes32)").unwrap();
+    let pl_call = encode_call(&q_call, &[probe_addr.to_bech32m()]).unwrap();
+    let res_call = vm
+        .execute_call(
+            world.clone(),
+            CallFrame {
+                contract_address: probe_addr.0,
+                caller_tag: deployer,
+                disclosed_value: None,
+                attached_value_commitment: [0u8; 32],
+                is_static: false,
+                depth: 0,
+            },
+            pl_call,
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+    match res_call {
+        ExecOutcome::Success { output, .. } => {
+            assert_eq!(output.as_slice(), probe_hash.as_slice());
+        }
+        other => panic!("FORTCODE callContract failed: {other:?}"),
+    }
+
+    // 4. FORTCODE callContract with value > 0 MUST revert.
+    let q_val = ParsedSignature::parse("queryCodeHashWithValue(address)(bytes32)").unwrap();
+    let pl_val = encode_call(&q_val, &[echo_addr.to_bech32m()]).unwrap();
+    let res_val = vm
+        .execute_call(
+            world.clone(),
+            CallFrame {
+                contract_address: probe_addr.0,
+                caller_tag: deployer,
+                disclosed_value: None,
+                attached_value_commitment: [0u8; 32],
+                is_static: false,
+                depth: 0,
+            },
+            pl_val,
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+    match res_val {
+        ExecOutcome::Reverted { reason, .. } => {
+            assert!(
+                reason.contains("FORTCODE code-hash query must not attach value"),
+                "unexpected revert reason: {reason}"
+            );
+        }
+        other => panic!("FORTCODE with value > 0 must revert, got {other:?}"),
+    }
+
+    // 5. Non-FORTCODE staticCall to L1_SPONSOR_REG MUST revert.
+    let res_bad = vm
+        .execute_call(
+            world.clone(),
+            CallFrame {
+                contract_address: probe_addr.0,
+                caller_tag: deployer,
+                disclosed_value: None,
+                attached_value_commitment: [0u8; 32],
+                is_static: true,
+                depth: 0,
+            },
+            fip4_selector("queryBadL1Static()").to_vec(),
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+    match res_bad {
+        ExecOutcome::Reverted { reason, .. } => {
+            assert!(
+                reason.contains("L1 sponsor registry mutation forbidden"),
+                "unexpected revert reason: {reason}"
+            );
+        }
+        other => panic!("non-FORTCODE staticCall to L1_SPONSOR_REG must revert, got {other:?}"),
+    }
+
+    // 6. V18 delegate-call accepts > 64 KiB payload (70 KiB <= 512 KiB).
+    let mut large_payload = vec![0x42u8; 70_000];
+    // Avoid reserved 0x00000000 init selector prefix.
+    large_payload[..4].copy_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+    let res_large = vm
+        .execute_call(
+            world.clone(),
+            CallFrame {
+                contract_address: proxy_addr.0,
+                caller_tag: deployer,
+                disclosed_value: None,
+                attached_value_commitment: [0u8; 32],
+                is_static: false,
+                depth: 0,
+            },
+            large_payload,
+            DEFAULT_TEST_FUEL,
+        )
+        .await
+        .unwrap();
+    match res_large {
+        ExecOutcome::Success { output, .. } => {
+            assert_eq!(decode_returns(&["uint64".into()], &output).unwrap(), vec!["70000"]);
+        }
+        other => panic!("70 KiB V18 delegatecall must succeed, got {other:?}"),
     }
 }

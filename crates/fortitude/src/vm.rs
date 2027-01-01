@@ -29,8 +29,8 @@ use crate::{
         MAX_STORAGE_KEY_BYTES, MAX_STORAGE_VALUE_BYTES, MIN_BUCKET_AMOUNT, ML_KEM_1024_EK_BYTES,
         NATIVE_FORT_ASSET_ID, PqFuelSchedule, SEALED_EK_HEADER_BYTES, SEALED_KEM_HEADER_CT_BYTES,
         SigAlg, StateFuelSchedule, compute_note_commitment, derive_and_validate_stealth_pk_hash,
-        derive_wallet_caller_tag, encapsulate_mlkem1024_deterministic, host_copy_fuel, sha3_256,
-        validate_koala_spend_pk, verify_signature,
+        derive_wallet_caller_tag, encapsulate_mlkem1024_deterministic, host_copy_fuel,
+        is_l1_sponsor_registry, sha3_256, validate_koala_spend_pk, verify_signature,
     },
     zk::{
         CustodyTransformPublic, L2_STMT_MAGIC, L2_STMT_MAGIC_V2,
@@ -4666,6 +4666,36 @@ async fn exec_call_contract_vm(
         ),));
     };
 
+    // Protocol V18 (`v0.9.5`): `FORTCODE` read-only code-hash query on `L1_SPONSOR_REG`
+    // (`b"FORTCODE" || addr[32]` -> 32-byte `code_hash` or `[0u8; 32]`), matching
+    // `fort-vm/src/host.rs`.
+    if is_l1_sponsor_registry(&target) {
+        if payload.len() == 40 && payload.starts_with(b"FORTCODE") {
+            if explicit_val != 0 {
+                return Ok((apply_expect_revert(
+                    expected_revert,
+                    Err("FORTCODE code-hash query must not attach value".to_string()),
+                ),));
+            }
+            let read_fuel = store.data().state_fuel.read_cost(32, 32);
+            consume_host_fuel(&mut store, read_fuel)?;
+            let mut query_addr = [0u8; 32];
+            query_addr.copy_from_slice(&payload[8..40]);
+            let code_hash = world
+                .lock()
+                .unwrap()
+                .accounts
+                .get(&query_addr)
+                .copied()
+                .unwrap_or([0u8; 32]);
+            return Ok((apply_expect_revert(expected_revert, Ok(code_hash.to_vec())),));
+        }
+        return Ok((apply_expect_revert(
+            expected_revert,
+            Err("unknown L1 sponsor registry opcode".to_string()),
+        ),));
+    }
+
     let (caller_tag, attached_val, pre_debit_snapshot, pre_journal_snapshot) = {
         let mut w = world.lock().unwrap();
         if w.pending_creator_init.contains_key(&target) {
@@ -4849,6 +4879,33 @@ async fn exec_static_call_vm(
         return Ok((apply_expect_revert(
             expected_revert,
             Err("static-call cannot invoke reserved init opcode 0x00000000".to_string()),
+        ),));
+    }
+
+    // Protocol V18 (`v0.9.5`): `FORTCODE` read-only code-hash query on `L1_SPONSOR_REG`
+    // (`b"FORTCODE" || addr[32]` -> 32-byte `code_hash` or `[0u8; 32]`), matching
+    // `fort-vm/src/host.rs`.
+    if is_l1_sponsor_registry(&target) {
+        if payload.len() == 40 && payload.starts_with(b"FORTCODE") {
+            let read_fuel = store.data().state_fuel.read_cost(32, 32);
+            consume_host_fuel(&mut store, read_fuel)?;
+            let mut query_addr = [0u8; 32];
+            query_addr.copy_from_slice(&payload[8..40]);
+            let code_hash = world
+                .lock()
+                .unwrap()
+                .accounts
+                .get(&query_addr)
+                .copied()
+                .unwrap_or([0u8; 32]);
+            return Ok((apply_expect_revert(expected_revert, Ok(code_hash.to_vec())),));
+        }
+        return Ok((apply_expect_revert(
+            expected_revert,
+            Err(
+                "static-call: L1 sponsor registry mutation forbidden in read-only context"
+                    .to_string(),
+            ),
         ),));
     }
 

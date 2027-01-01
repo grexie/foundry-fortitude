@@ -53,7 +53,22 @@ pub const MAX_STARK_PROOF_BYTES: usize = 512 * 1024 + 256;
 pub const MAX_PUBKEY_BYTES: usize = 4_096;
 pub const MAX_SIG_BYTES: usize = 20_000;
 pub const MAX_MEMO_BYTES: usize = 64;
-pub const MAX_DELEGATE_PAYLOAD_BYTES: usize = 65_536;
+/// Protocol V18 `delegate-call` payload cap (512 KiB), matching
+/// `fort-vm/src/proxy.rs::MAX_DELEGATE_PAYLOAD_BYTES_V18`.
+pub const MAX_DELEGATE_PAYLOAD_BYTES: usize = 524_288;
+
+/// Canonical Layer 1 `FIP-103` native Sponsor Registry & V18 `FORTCODE` precompile address
+/// (`SHA3-256("fort:fip103:sponsor-registry:v1:")`), matching
+/// `fort_state::fip103_sponsor_registry_address`.
+pub fn l1_sponsor_registry_address() -> [u8; 32] {
+    sha3_256(b"fort:fip103:sponsor-registry:v1:")
+}
+
+/// Returns `true` iff `addr` is the canonical Layer 1 `FIP-103` native Sponsor Registry precompile.
+#[inline]
+pub fn is_l1_sponsor_registry(addr: &[u8; 32]) -> bool {
+    *addr == l1_sponsor_registry_address()
+}
 
 /// Supported NIST post-quantum signature algorithms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

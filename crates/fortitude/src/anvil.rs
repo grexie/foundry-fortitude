@@ -34,15 +34,15 @@ use std::{
 };
 
 /// Unified Protocol & Release identity for Anvil banner and `/status` (`Codex FOUNDRY-01`).
-pub const ANVIL_PROTOCOL_VERSION: u32 = 17;
-pub const ANVIL_VERSION: &str = "0.9.4";
-pub const ANVIL_MIN_SDK_VERSION: &str = "0.9.4";
+pub const ANVIL_PROTOCOL_VERSION: u32 = 18;
+pub const ANVIL_VERSION: &str = "0.9.5";
+pub const ANVIL_MIN_SDK_VERSION: &str = "0.9.5";
 
 /// Base units per 1 FORT (`10^18`, matching Fortitude's 18-decimal native currency).
 pub const FORT_BASE_UNITS_PER_FORT: u128 = 1_000_000_000_000_000_000;
 
-/// Mainnet consensus contract deployment bytecode size limit (64 KiB).
-pub const MAX_DEPLOY_CODE_BYTES: usize = 65_536;
+/// Mainnet consensus contract deployment bytecode size limit (128 KiB on Protocol V18).
+pub const MAX_DEPLOY_CODE_BYTES: usize = 131_072;
 
 /// Hard cap on HTTP request body size for local Anvil endpoints (2 MiB).
 pub const MAX_ANVIL_BODY_BYTES: usize = 2 * 1024 * 1024;

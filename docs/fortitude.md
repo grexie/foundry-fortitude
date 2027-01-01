@@ -19,7 +19,7 @@ crates/fortitude (`foundry-fortitude` + `forlica-foundry-adapter`)
 ## Quickstart
 
 ```bash
-# Install Fortitude v0.9.4+ (`fort` and `forc`), then build this fork:
+# Install Fortitude v0.9.5+ (`fort` and `forc`), then build this fork:
 cargo install --path crates/fortitude --bin forlica-foundry-adapter
 cargo install --path crates/forge --bin forge
 cargo install --path crates/cast --bin cast
@@ -77,16 +77,19 @@ cast receipt 0x<tx-hash> --network fortitude --rpc-url maranaia
 ### Network Endpoints
 
 - **Mainnet (Chain 4134):** `https://rpc.mainnet.fortitude.grexie.com`
-- **Maranaia Testnet (Chain 4314, `v0.9.4` genesis `9052935d74fd616017059ba7fc7b0806faef44e462da5f7f3a28db51668460ec`):** `https://rpc.testnet-maranaia.fortitude.grexie.com`
+- **Maranaia Testnet (Chain 4314, `v0.9.5` Protocol `V18` genesis `c75bd28546165c461e1d2d49f44cfd314a4e84cbd72f27852d20c3012bd5f5c7`, `allocations_root` `4f415fce0b83400ea5f98136779969e00de39e0bc4a63133177c9ebaf0995dc8`):** `https://rpc.testnet-maranaia.fortitude.grexie.com`
 - **Local Simulation Devnet:** `http://127.0.0.1:8545`
+- **Canonical `v0.9.5` / `FIP-120` Genesis System Contracts:**
+  - `GrexieAuthorityRegistryProxy`: Mainnet `fort12wvfpwlpfy7xt8cq4444jwk3y0xj4k5s208mrdm4hyl5a6rj7qqsdjjz5c` · Maranaia `fort19x42eyx3wuur2sk8p5a32h8dzxva76k5nstjylprpz8jlnam8fwsqm2jm8`
+  - `FortitudeBugBountyProxy` (`FIP-120`): Mainnet `fort1ja9y5gvgepeukplu5p9s2lwfag47m57u9erugzt69tzsswwcjtjq5a5g96` · Maranaia `fort14u9kp22prsuqd2q6vrau5dpfpvd4du896ypn5rccmsuq9dezds5seykwre`
 
 ## Local Anvil Simulation Fidelity Disclosure
 
 `anvil --network fortitude` runs an **in-process local simulation devnet**, not a full consensus validator network:
 
-- `GET /status` and `anvil_nodeInfo` explicitly return `"simulation": true`, `"consensus_mode": "local_simulation"`, and `"finality_verified": false` (advertising Protocol `V17`, version `0.9.4`).
+- `GET /status` and `anvil_nodeInfo` explicitly return `"simulation": true`, `"consensus_mode": "local_simulation"`, and `"finality_verified": false` (advertising Protocol `V18`, version `0.9.5`).
 - `finalized_height` in local Anvil represents the simulated local block height only — **do not treat local Anvil `/status` responses as BFT/consensus finality guarantees**.
-- The local VM enforces production NIST FIPS 204/205 ML-DSA-65 / ML-DSA-87 / SLH-DSA verification, FIPS 203 ML-KEM-1024 (`FIP-118`, `forts3:`, `1,569`-byte custody envelopes), native `tag40` (`caller-tag40`, `verify-tag40`, `derive-tag40`), KoalaBear Poseidon2 hashing, Plonky3 FRI STARK verification (`FTL2ST02`/`FTL2PF02` & Mode B v3 context), `FIP-115` custody state-machine invariants, `FIP-117` deferred execution (`DEFERRED-001` Option 1 custody burn/refund), and EIP-2200/2929/3529 warm/cold storage gas schedules.
+- The local VM enforces Protocol `V18` `128 KiB` deploy bytecode cap, `512 KiB` `delegate-call` payload cap, `FORTCODE` read-only code-hash queries on `L1_SPONSOR_REG`, production NIST FIPS 204/205 ML-DSA-65 / ML-DSA-87 / SLH-DSA verification, FIPS 203 ML-KEM-1024 (`FIP-118`, `forts3:`, `1,569`-byte custody envelopes), native `tag40` (`caller-tag40`, `verify-tag40`, `derive-tag40`), KoalaBear Poseidon2 hashing, Plonky3 FRI STARK verification (`FTL2ST02`/`FTL2PF02` & Mode B v3 context), `FIP-115` custody state-machine invariants, `FIP-117` deferred execution (`DEFERRED-001` Option 1 custody burn/refund), and EIP-2200/2929/3529 warm/cold storage gas schedules.
 
 ## External Compiler Protocol (`wasm32-wasip2`)
 

@@ -40,9 +40,55 @@ pub const MAINNET_RPC_URL: &str = "https://rpc.mainnet.fortitude.grexie.com";
 /// Default Fortscan explorer & verification API base URL.
 pub const DEFAULT_FORTSCAN_URL: &str = "https://fortscan.grexie.com";
 
-/// Canonical Maranaia Testnet (`v0.9.4` Protocol V17) genesis hash (`Chain 4314`).
+/// Canonical Maranaia Testnet (`v0.9.5` Protocol V18) genesis hash (`Chain 4314`).
 pub const MARANAIA_GENESIS_HASH_HEX: &str =
-    "9052935d74fd616017059ba7fc7b0806faef44e462da5f7f3a28db51668460ec";
+    "c75bd28546165c461e1d2d49f44cfd314a4e84cbd72f27852d20c3012bd5f5c7";
+
+/// Canonical Maranaia Testnet (`v0.9.5` Protocol V18) genesis `allocations_root` (`Chain 4314`).
+pub const MARANAIA_ALLOCATIONS_ROOT_HEX: &str =
+    "4f415fce0b83400ea5f98136779969e00de39e0bc4a63133177c9ebaf0995dc8";
+
+/// Deterministic chain-scoped `FIP-116` Fortitude Grants DAO proxy address (`DaoUpgradeProxy`).
+pub fn dao_treasury_address_for_chain(chain_id: u64) -> address::FortAddress {
+    let prefix = format!("fort:{chain_id}:fip116:dao:v1:");
+    address::FortAddress(crypto::sha3_256(prefix.as_bytes()))
+}
+
+/// Deterministic chain-scoped Block-0 `FIP-116` `FortitudeGrantsDAO` implementation address.
+pub fn dao_implementation_address_for_chain(chain_id: u64) -> address::FortAddress {
+    let prefix = format!("fort:{chain_id}:fip116:dao-impl:v1:");
+    address::FortAddress(crypto::sha3_256(prefix.as_bytes()))
+}
+
+/// Deterministic chain-scoped `FIP-119` `FortitudeLiquidityPool` address (`v0.9.5` / Protocol V18).
+pub fn liquidity_pool_address_for_chain(chain_id: u64) -> address::FortAddress {
+    let prefix = format!("fort:{chain_id}:fip119:liquidity:v1:");
+    address::FortAddress(crypto::sha3_256(prefix.as_bytes()))
+}
+
+/// Deterministic chain-scoped `GrexieAuthorityRegistryProxy` address (`v0.9.5` / Protocol V18).
+pub fn grexie_authority_registry_address_for_chain(chain_id: u64) -> address::FortAddress {
+    let prefix = format!("fort:{chain_id}:grexie:authority:v1:");
+    address::FortAddress(crypto::sha3_256(prefix.as_bytes()))
+}
+
+/// Deterministic chain-scoped Block-0 `GrexieAuthorityRegistry` implementation address (`v0.9.5` / Protocol V18).
+pub fn grexie_authority_registry_impl_address_for_chain(chain_id: u64) -> address::FortAddress {
+    let prefix = format!("fort:{chain_id}:grexie:authority-impl:v1:");
+    address::FortAddress(crypto::sha3_256(prefix.as_bytes()))
+}
+
+/// Deterministic chain-scoped `FIP-120` `FortitudeBugBountyProxy` address (`v0.9.5` / Protocol V18).
+pub fn bug_bounty_proxy_address_for_chain(chain_id: u64) -> address::FortAddress {
+    let prefix = format!("fort:{chain_id}:fip120:bounty:v1:");
+    address::FortAddress(crypto::sha3_256(prefix.as_bytes()))
+}
+
+/// Deterministic chain-scoped Block-0 `FIP-120` `FortitudeBugBountyPayout` implementation address (`v0.9.5` / Protocol V18).
+pub fn bug_bounty_impl_address_for_chain(chain_id: u64) -> address::FortAddress {
+    let prefix = format!("fort:{chain_id}:fip120:bounty-impl:v1:");
+    address::FortAddress(crypto::sha3_256(prefix.as_bytes()))
+}
 
 /// Computes the deterministic fallback genesis hash for `chain_id` (`fort:genesis:v1: || chain_id`),
 /// matching `fort-node::types::default_genesis_hash`.
