@@ -205,7 +205,7 @@ pub fn anvil_status_json(chain_id: u64, w: &WorldState) -> Value {
         "protocol_version": ANVIL_PROTOCOL_VERSION,
         "version": ANVIL_VERSION,
         "min_sdk_version": ANVIL_MIN_SDK_VERSION,
-        "shielded_digest_version": 2,
+        "shielded_digest_version": 4,
         "pending_deferred": w.deferred_executions.len(),
     })
 }
