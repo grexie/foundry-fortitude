@@ -257,6 +257,13 @@ pub async fn verify_contract_on_fortscan(
             )
         })?;
 
+    let interfaces: Vec<String> = compiled
+        .abi
+        .interface_ids
+        .iter()
+        .map(|(k, _)| k.trim_start_matches('I').to_ascii_uppercase())
+        .collect();
+
     let mut payload = json!({
         "chainId": chain_id,
         "address": canonical_addr,
@@ -265,6 +272,7 @@ pub async fn verify_contract_on_fortscan(
         "storageTarget": compiled.storage,
         "entryFile": entry_file,
         "files": files_map,
+        "interfaces": interfaces,
         "abi": compiled.abi.entries,
         "name": compiled.contract_name,
         "codeHash": local_code_hash,
@@ -275,7 +283,16 @@ pub async fn verify_contract_on_fortscan(
         payload["compiledWasmBase64"] = json!(BASE64.encode(&compiled.component_wasm));
     }
     if let Some(ref layout) = compiled.storage_layout {
-        payload["layout"] = normalize_layout_for_fortscan(layout);
+        let mut normalized = normalize_layout_for_fortscan(layout);
+        if let Some(obj) = normalized.as_object_mut()
+            && !obj
+                .get("contract")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.trim().is_empty())
+        {
+            obj.insert("contract".to_string(), json!(compiled.contract_name));
+        }
+        payload["layout"] = normalized;
     }
     if let Some(ref circuits) = compiled.circuits {
         payload["l2_circuits"] = circuits.clone();
@@ -292,21 +309,21 @@ pub async fn verify_contract_on_fortscan(
 
     let base_str = fortscan_url.as_str().trim_end_matches('/');
     let verify_url = format!("{base_str}/api/v1/verify");
-    // Disable redirects so Bearer auth is never forwarded to a third-party host.
+    // Disable redirects so API key credentials are never forwarded to a third-party host.
     let http = Client::builder()
         .timeout(Duration::from_secs(60))
         .redirect(RedirectPolicy::none())
         .build()?;
     let resp = http
         .post(&verify_url)
-        .bearer_auth(&api_key)
+        .header("x-api-key", api_key.trim())
         .json(&payload)
         .send()
         .await
         .wrap_err_with(|| format!("failed to POST {verify_url}"))?;
     let status = resp.status();
     if status.is_redirection() {
-        bail!("Fortscan verification refused HTTP redirect ({status}) to protect Bearer credentials");
+        bail!("Fortscan verification refused HTTP redirect ({status}) to protect API key credentials");
     }
     let val: Value = resp.json().await.wrap_err("invalid JSON from Fortscan /api/v1/verify")?;
     if !status.is_success() || val.get("verified").and_then(|v| v.as_bool()) != Some(true) {
@@ -350,10 +367,18 @@ pub fn normalize_layout_for_fortscan(parsed: &Value) -> Value {
                 obj
             })
             .collect();
-        json!({
+        let mut out = json!({
             "version": parsed.get("format").and_then(|v| v.as_str()).unwrap_or("forlica-slots-v1"),
             "fields": fields,
-        })
+        });
+        if let Some(contract) = parsed
+            .get("contract")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+        {
+            out["contract"] = json!(contract);
+        }
+        out
     } else {
         parsed.clone()
     }

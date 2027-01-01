@@ -217,6 +217,7 @@ impl SendTxArgs {
             let out = foundry_fortitude::rpc::cast_send_fortitude(
                 &root,
                 &rpc_url,
+                chain_id,
                 self.wallet.as_deref(),
                 self.leaf_index,
                 &to,

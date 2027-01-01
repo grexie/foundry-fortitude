@@ -26,6 +26,7 @@ jobs:
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
         with:
           repository: grexie/fortitude
+          ref: 29515a02a9cc3043ad6011c16f062ec572295183 # v0.9.2
           path: fortitude
 
       - name: Install Rust toolchain

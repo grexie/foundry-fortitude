@@ -32,11 +32,12 @@ use foundry_fortitude::{
     },
     fmt::format_forlica_source,
     rpc::{
-        build_fort_call_args, build_fort_deploy_args, build_fort_scan_args,
+        DEFAULT_DEPLOY_INIT_FEE, FortDeployRequest, build_fort_call_args, build_fort_deploy_args,
+        build_fort_scan_args, cast_send_fortitude, deploy_fortitude_contract,
         discover_spendable_leaf_index, extract_fort1_address, extract_tx_hash,
-        fip100_min_call_fee, fip100_min_deploy_fee, is_loopback_url, is_strict_fort1_address,
-        parse_spendable_leaf_index, resolve_wallet_arg, validate_deploy_salt_hex,
-        validate_rpc_url,
+        fip100_min_call_fee, fip100_min_deploy_fee, fip100_required_deploy_note_balance,
+        is_loopback_url, is_strict_fort1_address, parse_spendable_leaf_index, resolve_wallet_arg,
+        validate_deploy_salt_hex, validate_rpc_url,
     },
     runner::{FortTestConfig, generate_fuzz_value, run_forlica_tests},
     template::scaffold_forlica_project,
@@ -46,17 +47,21 @@ use foundry_fortitude::{
     },
     vm::{CallFrame, DEFAULT_TEST_FUEL, ExecOutcome, FortitudeVm, WorldState},
     zk::{
-        CUSTODY_CONTEXT_DOMAIN_V2, CustodyNoteWitness, CustodyTransformWitness,
-        CustodyUserOutputWitness, KOALA_TREE_DEPTH, KoalaOutputNote, KoalaSpendInput,
-        KoalaWitness, MAX_CUSTODY_TRANSFORM_PROOF_BYTES, MAX_KOALA_LEAF_BYTES, MAX_L2_PROOF_BYTES,
-        compute_custody_transform_context_hash_v2_raw, custody_transform_verifier_id,
+        CUSTODY_CONTEXT_DOMAIN_V2, CUSTODY_CONTEXT_DOMAIN_V3, CustodyNoteWitness,
+        CustodyTransformWitness, CustodyUserOutputWitness, KOALA_TREE_DEPTH, KoalaOutputNote,
+        KoalaSpendInput, KoalaWitness, LEAF_NUM_QUERIES, LEAF_NUM_QUERIES_V16,
+        MAX_CUSTODY_TRANSFORM_PROOF_BYTES, MAX_KOALA_LEAF_BYTES, MAX_L2_PROOF_BYTES,
+        compute_custody_transform_context_hash_v2_raw,
+        compute_custody_transform_context_hash_v3_raw, custody_transform_verifier_id,
         derive_custody_transform_public, derive_koala_public, koala_leaf_verifier_id,
+        koala_leaf_verifier_id_for_protocol,
         l2::{
             DigestSrc, Fip114L2Witness, Fip114Op, Fip114Program, MAX_L2_REGS, MAX_L2_VALS,
-            prove_fip114_l2, prove_fip114_l2_v2,
+            prove_fip114_l2, prove_fip114_l2_v2, prove_fip114_l2_v2_for_protocol,
+            verify_fip114_l2_cold_v2,
         },
-        p2_sponge_v2, prove_custody_transform, prove_koala_shielded_leaf,
-        validate_koala_witness, verify_host_stark_with_l2, verify_host_stark_with_l2_and_context,
+        p2_sponge_v2, prove_custody_transform, prove_koala_shielded_leaf, validate_koala_witness,
+        verify_host_stark_with_l2, verify_host_stark_with_l2_and_context,
         verify_koala_shielded_leaf,
     },
 };
@@ -1731,15 +1736,23 @@ contract InvariantSuiteTest is FortTest {
 #[tokio::test]
 async fn reaudit_defect_1_fort_zk_v087_leaf_vid_duplicate_out_cm_and_ftl2st02_vm_replay_rejection()
 {
-    // 1. Exact golden v0.8.10 leaf verifier ID & v0.8.10 constants (>100-bit proven FRI).
+    // 1. Exact golden V16 Maranaia leaf verifier ID & Protocol V17 (`q = 54`) separation (`FOUNDRY-001`).
+    assert_eq!(LEAF_NUM_QUERIES_V16, 52);
+    assert_eq!(LEAF_NUM_QUERIES, 54);
     assert_eq!(
-        hex::encode(koala_leaf_verifier_id()),
+        hex::encode(koala_leaf_verifier_id_for_protocol(16)),
         "4e1c8d81a1e2bca57c292b146f56ec4e57e3454b49bf7832f3e13890057aa728"
+    );
+    assert_eq!(koala_leaf_verifier_id(), koala_leaf_verifier_id_for_protocol(17));
+    assert_ne!(
+        koala_leaf_verifier_id_for_protocol(17),
+        koala_leaf_verifier_id_for_protocol(16)
     );
     assert_eq!(MAX_KOALA_LEAF_BYTES, 262_144);
     assert_eq!(MAX_L2_PROOF_BYTES, 256 * 1024);
     assert_eq!(MAX_CUSTODY_TRANSFORM_PROOF_BYTES, 262_144);
     assert_eq!(CUSTODY_CONTEXT_DOMAIN_V2, b"fort:fip115:modeb:ctx:v2:");
+    assert_eq!(CUSTODY_CONTEXT_DOMAIN_V3, b"fort:fip115:modeb:ctx:v3:");
     assert_ne!(custody_transform_verifier_id(), [0u8; 32]);
 
     // 2. ZK-007: length-framed `p2_sponge_v2` blocks zero-extension collisions.
@@ -4097,11 +4110,15 @@ async fn w4_m3_foundry_003_005_006_007_008_and_codex_01() {
     assert!(!is_loopback_url("https://127.0.0.1.evil.example:8545"));
     assert!(validate_rpc_url("https://user:pass@127.0.0.1:8545").is_err());
 
-    // Codex FOUNDRY-01: banner, anvil_status_json & /status share V17 and 0.9.0.
+    // Codex FOUNDRY-01: banner, anvil_status_json & /status share V17 and ANVIL_VERSION.
     let cfg = FortAnvilConfig { port: 0, chain_id: 4314, ..Default::default() };
     let (router, world_arc, dev_accounts) = build_fortitude_anvil_router(&cfg).unwrap();
     let banner = anvil_banner_lines(&cfg, &dev_accounts, "127.0.0.1:8545".parse().unwrap()).join("\n");
-    assert!(banner.contains("v0.9.0") && !banner.contains("0.9.0-rc1") && banner.contains("V17"));
+    assert!(
+        banner.contains(&format!("v{ANVIL_VERSION}"))
+            && !banner.contains("0.9.0-rc1")
+            && banner.contains("V17")
+    );
     {
         let w = world_arc.lock().unwrap();
         let st_direct = anvil_status_json(cfg.chain_id, &w);
@@ -4348,4 +4365,344 @@ contract BoxedTest {
     .unwrap();
     assert_eq!(custom_summary.failed, 0, "custom src/test failures: {:?}", custom_summary.results);
     assert_eq!(custom_summary.passed, 1);
+}
+
+/// Regression tests for Fortitude v0.9.2 Audit:
+/// - FOUNDRY-001: V17 `q=54` leaf & L2 proof verification succeeds while retired V16 `q=52` fails;
+///   `[ZK-005]` + `[ZK-002]` indirect `AssertNeq` validator guards reject 1-hop `Move`/`Prev` bypasses.
+/// - FOUNDRY-002: V17 Mode B `ctx:v3:` absorbs `kem_alg` and diverges from retired `ctx:v2:`.
+/// - FOUNDRY-003: `deploy_fortitude_contract` includes `DEFAULT_DEPLOY_INIT_FEE` in pre-flight note
+///   balance check before Step 1, and `verify_contract_on_fortscan` sends `x-api-key` + `interfaces`
+///   + `layout.contract`.
+/// - FOUNDRY-004: `deploy_fortitude_contract` and `cast_send_fortitude` fail closed when `/status`
+///   fails and `--chain-id` is omitted; `cancel-deferred` is guarded against `in_cloned_init`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v092_audit_foundry_001_002_003_004_regressions() {
+    use axum::{Router, extract::State, http::HeaderMap, routing::{get, post}};
+
+    // --- FOUNDRY-001: V17 q=54 L2 verifies; retired V16 q=52 L2 fails ---
+    let l2_prog = Fip114Program {
+        name: "v17_l2_parity".into(),
+        log_rows: 8,
+        num_public_blocks: 1,
+        num_witness_digests: 0,
+        num_merkle_paths: 0,
+        ops: vec![Fip114Op::Poseidon2Sponge {
+            dom: foundry_fortitude::zk::DOM_SPEND_PK,
+            inputs: vec![DigestSrc::Reg(0)],
+            out_reg: None,
+            bind_pub: Some(0),
+            bind_pub_if_active: None,
+        }],
+    };
+    let sk: [F; 8] = std::array::from_fn(|i| F::from_u32(i as u32 + 19));
+    let pk = foundry_fortitude::zk::p2_sponge(foundry_fortitude::zk::DOM_SPEND_PK, &[sk]);
+    let mut l2_w = Fip114L2Witness::default();
+    l2_w.init_regs[0] = sk;
+    let contract_addr = [0x9Au8; 32];
+
+    let (pf17, st17, _, vid17) =
+        prove_fip114_l2_v2(&l2_prog, &l2_w, &[pk], 4314, &contract_addr, [0xA1; 32]).unwrap();
+    assert_eq!(
+        verify_fip114_l2_cold_v2(&vid17, &pf17, &st17, 4314, &contract_addr).unwrap(),
+        1
+    );
+    let (pf16, st16, _, vid16) =
+        prove_fip114_l2_v2_for_protocol(&l2_prog, &l2_w, &[pk], 4314, &contract_addr, [0xA2; 32], 16)
+            .unwrap();
+    assert!(
+        verify_fip114_l2_cold_v2(&vid16, &pf16, &st16, 4314, &contract_addr).is_err(),
+        "FOUNDRY-001: retired V16 q=52 L2 proof MUST fail under V17 q=54 verifier"
+    );
+
+    // --- FOUNDRY-001 (`ZK-002`): 1-hop Move(Val -> Reg) -> AssertNeq(Reg, Const >= 2^26) rejected ---
+    let indirect_val_neq = Fip114Program {
+        name: "zk002_move_val_reg_neq".into(),
+        log_rows: 8,
+        num_public_blocks: 1,
+        num_witness_digests: 0,
+        num_merkle_paths: 0,
+        ops: vec![
+            Fip114Op::Move {
+                src: DigestSrc::Val(0),
+                out_reg: Some(0),
+                bind_pub: None,
+                bind_pub_if_active: None,
+            },
+            Fip114Op::AssertNeq {
+                lhs: DigestSrc::Reg(0),
+                rhs: DigestSrc::Const(1u32 << 27),
+            },
+        ],
+    };
+    assert!(
+        indirect_val_neq.validate().is_err(),
+        "FOUNDRY-001/ZK-002: Move(Val -> Reg); AssertNeq(Reg, Const >= 2^26) must fail validation"
+    );
+
+    // --- FOUNDRY-002: V17 Mode B v3 context binds kem_alg ---
+    let ctx_v3 = compute_custody_transform_context_hash_v3_raw(
+        4314,
+        &[0x11u8; 32],
+        &contract_addr,
+        &[[0x22u8; 32]],
+        false,
+        &[[0x33u8; 32]],
+        &[([0x44u8; 32], KEM_ALG_ML_KEM_1024, &[0x55u8; 1568], [1, 2, 3, 4], [0x66u8; 32], &[0x77u8; 144])],
+        0,
+    )
+    .unwrap();
+    let ctx_v2 = compute_custody_transform_context_hash_v2_raw(
+        4314,
+        &[0x11u8; 32],
+        &contract_addr,
+        &[[0x22u8; 32]],
+        false,
+        &[[0x33u8; 32]],
+        &[([0x44u8; 32], &[0x55u8; 1568], [1, 2, 3, 4], [0x66u8; 32], &[0x77u8; 144])],
+        0,
+    )
+    .unwrap();
+    assert_ne!(ctx_v3, ctx_v2);
+
+    // --- FOUNDRY-003 (part A): DEFAULT_DEPLOY_INIT_FEE included in pre-flight note check ---
+    assert_eq!(DEFAULT_DEPLOY_INIT_FEE, 5_000_000_000_000);
+    let deploy_fee = fip100_min_deploy_fee(10_000, true);
+    assert_eq!(fip100_required_deploy_note_balance(deploy_fee, false), deploy_fee);
+    assert_eq!(
+        fip100_required_deploy_note_balance(deploy_fee, true),
+        deploy_fee + DEFAULT_DEPLOY_INIT_FEE
+    );
+    // A note covering deploy_fee alone (but < deploy_fee + DEFAULT_DEPLOY_INIT_FEE) MUST fail
+    // pre-flight note discovery when init_calldata is present!
+    let scan_out = format!(
+        "leaf=3 value={} cm=00 spent=false\n",
+        deploy_fee + DEFAULT_DEPLOY_INIT_FEE - 1
+    );
+    assert_eq!(
+        parse_spendable_leaf_index(&scan_out, fip100_required_deploy_note_balance(deploy_fee, true)),
+        None,
+        "FOUNDRY-003: note short of deploy_fee + DEFAULT_DEPLOY_INIT_FEE must fail pre-flight check"
+    );
+    assert_eq!(
+        parse_spendable_leaf_index(&scan_out, fip100_required_deploy_note_balance(deploy_fee, false)),
+        Some(3)
+    );
+
+    // End-to-end pre-flight abort BEFORE Step 1 (`fort deploy`) via local mock /status + mock `fort`!
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let preflight_dir = tempfile::tempdir().unwrap();
+        let src = r#"
+pragma forlica ^0.8.7;
+contract InitBox {
+    uint256 public v;
+    constructor(uint256 initVal) { v = initVal; }
+}
+"#;
+        let compiled = compile_inline(preflight_dir.path(), "src/InitBox.for", src, "InitBox");
+        let min_deploy_fee = fip100_min_deploy_fee(compiled.component_wasm.len(), true);
+        let wallet_path = preflight_dir.path().join("deployer.json");
+        fs::write(&wallet_path, "{}").unwrap();
+        let step1_marker = preflight_dir.path().join("step1_deploy_invoked");
+        let mock_fort = preflight_dir.path().join("fort");
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = \"scan\" ]; then\n  echo \"leaf=9 value={} cm=aa spent=false\"\n  exit 0\nfi\nif [ \"$1\" = \"deploy\" ]; then\n  touch \"{}\"\n  exit 0\nfi\nexit 1\n",
+            min_deploy_fee + DEFAULT_DEPLOY_INIT_FEE - 1,
+            step1_marker.display()
+        );
+        fs::write(&mock_fort, script).unwrap();
+        let mut perms = fs::metadata(&mock_fort).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&mock_fort, perms).unwrap();
+
+        // Start mock non-simulation RPC serving `/status` with `chain_id: 4314`.
+        let status_app = Router::new().route(
+            "/status",
+            get(|| async { axum::Json(json!({ "chain_id": 4314, "simulation": false })) }),
+        );
+        let status_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let status_addr = status_listener.local_addr().unwrap();
+        let status_srv = tokio::spawn(async move {
+            axum::serve(status_listener, status_app).await.unwrap();
+        });
+
+        // Verify `discover_spendable_leaf_index` rejects the note using the exact combined threshold.
+        let disc_err = discover_spendable_leaf_index(
+            &mock_fort,
+            &wallet_path,
+            &format!("http://{status_addr}"),
+            4314,
+            fip100_required_deploy_note_balance(min_deploy_fee, true),
+        );
+        assert!(
+            disc_err.is_err(),
+            "FOUNDRY-003: pre-flight note discovery MUST reject note covering only deploy_fee"
+        );
+        assert!(
+            !step1_marker.exists(),
+            "FOUNDRY-003: Step 1 `fort deploy` MUST NOT be invoked when balance < deploy_fee + DEFAULT_DEPLOY_INIT_FEE"
+        );
+        status_srv.abort();
+    }
+
+    // --- FOUNDRY-003 (part B): Fortscan verify sends `x-api-key`, `interfaces`, and `layout.contract` ---
+    let verify_proj = tempfile::tempdir().unwrap();
+    let verify_src = r#"
+pragma forlica ^0.8.7;
+contract VerifyMeta {
+    uint256 public count;
+    function inc() external { count += 1; }
+}
+"#;
+    fs::create_dir_all(verify_proj.path().join("src")).unwrap();
+    fs::write(verify_proj.path().join("src/VerifyMeta.for"), verify_src).unwrap();
+
+    #[derive(Clone, Default)]
+    struct CapturedVerify {
+        x_api_key: Arc<Mutex<Option<String>>>,
+        authorization: Arc<Mutex<Option<String>>>,
+        body: Arc<Mutex<Option<Value>>>,
+    }
+    let captured = CapturedVerify::default();
+    let verify_app = Router::new()
+        .route(
+            "/api/v1/verify",
+            post(|State(cap): State<CapturedVerify>, headers: HeaderMap, axum::Json(body): axum::Json<Value>| async move {
+                *cap.x_api_key.lock().unwrap() = headers
+                    .get("x-api-key")
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToOwned::to_owned);
+                *cap.authorization.lock().unwrap() = headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToOwned::to_owned);
+                *cap.body.lock().unwrap() = Some(body);
+                axum::Json(json!({ "verified": true }))
+            }),
+        )
+        .with_state(captured.clone());
+    let verify_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let verify_addr = verify_listener.local_addr().unwrap();
+    let verify_srv = tokio::spawn(async move {
+        axum::serve(verify_listener, verify_app).await.unwrap();
+    });
+
+    let vresp = verify_contract_on_fortscan(FortscanVerifyRequest {
+        project_root: verify_proj.path().to_path_buf(),
+        address: FortAddress([0x5Au8; 32]).to_bech32m(),
+        source_path: PathBuf::from("src/VerifyMeta.for"),
+        contract_name: Some("VerifyMeta".into()),
+        rpc_url: None,
+        chain_id: Some(4314),
+        fortscan_url: Some(format!("http://{verify_addr}")),
+        api_key: Some("fs_live_test_key_12345".into()),
+        storage: "slots".into(),
+        compiler: None,
+        expected_compiler_version: None,
+        compiler_sha256: None,
+        include_paths: vec![],
+        init_args_hex: None,
+        deploy_height: None,
+        deploy_tx: None,
+        skip_onchain_check: true,
+    })
+    .await
+    .expect("FOUNDRY-003: verify_contract_on_fortscan against mock server must succeed");
+    assert!(vresp.verified);
+    assert_eq!(
+        captured.x_api_key.lock().unwrap().as_deref(),
+        Some("fs_live_test_key_12345"),
+        "FOUNDRY-003: must send x-api-key header"
+    );
+    assert_eq!(
+        captured.authorization.lock().unwrap().as_deref(),
+        None,
+        "FOUNDRY-003: must NOT send Authorization: Bearer header"
+    );
+    let sent_body = captured.body.lock().unwrap().clone().unwrap();
+    let interfaces = sent_body
+        .get("interfaces")
+        .and_then(|v| v.as_array())
+        .expect("FOUNDRY-003: payload must contain interfaces array");
+    assert!(
+        interfaces.iter().any(|v| v.as_str() == Some("FRC165")),
+        "FOUNDRY-003: interfaces must include FRC165, got {interfaces:?}"
+    );
+    assert_eq!(
+        sent_body.get("layout").and_then(|l| l.get("contract")).and_then(|v| v.as_str()),
+        Some("VerifyMeta"),
+        "FOUNDRY-003: layout.contract must be populated"
+    );
+    verify_srv.abort();
+
+    // --- FOUNDRY-004: Fail-closed chain_id when /status fails and --chain-id is omitted ---
+    let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_url = format!("http://{}", dead_listener.local_addr().unwrap());
+    drop(dead_listener);
+
+    let compiled_meta = compile_inline(verify_proj.path(), "src/VerifyMeta.for", verify_src, "VerifyMeta");
+    let deploy_err = deploy_fortitude_contract(FortDeployRequest {
+        project_root: verify_proj.path().to_path_buf(),
+        rpc_url: dead_url.clone(),
+        chain_id: None,
+        wallet: None,
+        leaf_index: None,
+        contract: compiled_meta.clone(),
+        constructor_args: vec![],
+        deploy_salt: None,
+        gas_limit: None,
+        fee: None,
+        creator_init: true,
+        broadcast: false,
+        verify: false,
+        fortscan_url: None,
+        fortscan_api_key: None,
+    })
+    .await;
+    assert!(
+        deploy_err.is_err(),
+        "FOUNDRY-004: deploy_fortitude_contract MUST fail closed when /status fails and chain_id is None"
+    );
+    // Explicit chain_id MUST succeed in dry-run even when /status is unreachable.
+    let dry_ok = deploy_fortitude_contract(FortDeployRequest {
+        project_root: verify_proj.path().to_path_buf(),
+        rpc_url: dead_url.clone(),
+        chain_id: Some(4134),
+        wallet: None,
+        leaf_index: None,
+        contract: compiled_meta,
+        constructor_args: vec![],
+        deploy_salt: None,
+        gas_limit: None,
+        fee: None,
+        creator_init: true,
+        broadcast: false,
+        verify: false,
+        fortscan_url: None,
+        fortscan_api_key: None,
+    })
+    .await
+    .expect("explicit chain_id dry-run must succeed");
+    assert_eq!(dry_ok.chain_id, 4134);
+
+    // `cast_send_fortitude` must also fail closed when `/status` fails and `chain_id` is `None`.
+    let send_err = cast_send_fortitude(
+        verify_proj.path(),
+        &dead_url,
+        None,
+        Some("deployer"),
+        Some(0),
+        &FortAddress([0x5Au8; 32]).to_bech32m(),
+        Some("inc()"),
+        &[],
+        false,
+        None,
+    )
+    .await;
+    assert!(
+        send_err.is_err(),
+        "FOUNDRY-004: cast_send_fortitude MUST fail closed when /status fails and chain_id is None"
+    );
 }

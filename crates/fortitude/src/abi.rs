@@ -775,6 +775,8 @@ pub struct ForcAbi {
     pub compiler: String,
     #[serde(default)]
     pub entries: Vec<ForcAbiEntry>,
+    #[serde(default)]
+    pub interface_ids: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -34,7 +34,7 @@ use crate::{
     },
     zk::{
         CustodyTransformPublic, L2_STMT_MAGIC, L2_STMT_MAGIC_V2,
-        MAX_CUSTODY_TRANSFORM_PROOF_BYTES, compute_custody_transform_context_hash_v2_raw,
+        MAX_CUSTODY_TRANSFORM_PROOF_BYTES, compute_custody_transform_context_hash_v3_raw,
         hash_bytes_to_koala_bytes32, koala_leaf_verifier_id, koala_merkle_hash_bytes32_strict,
         peek_l2_proof_weight, try_koala_compute_custody_note_commitment_bytes,
         verify_custody_transform, verify_host_stark_with_l2_and_context,
@@ -123,6 +123,9 @@ pub struct DeferredExecution {
     /// `DEFERRED-001` Option 1 (`V17`): `true` iff scheduled as a nested timer from contract
     /// custody (`deferred_phase_funding`); wallet/sponsor-funded timers burn 100% on settlement.
     pub funded_from_custody: bool,
+    /// `DEFERRED-001` (`V17`): `true` for V17+ entries whose state-root commitment binds
+    /// `funded_from_custody` (`v2` entry commitment parity with `fort-state`).
+    pub v17_entry: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -348,7 +351,7 @@ pub struct WorldState {
     pub cheatcodes: CheatcodeState,
     /// Chain ID bound into `FTL2ST02`/`FTL2PF02` (`ZK-010`) and Mode B `FTCSTY01` (`FOUNDRY-002`).
     pub chain_id: u64,
-    /// Genesis hash bound into Mode B `FTCSTY01` (`compute_custody_transform_context_hash_v2_raw`, `FOUNDRY-002`).
+    /// Genesis hash bound into Mode B `FTCSTY01` (`compute_custody_transform_context_hash_v3_raw`, `FOUNDRY-002`).
     pub genesis_hash: [u8; 32],
     /// Current transaction hash bound into `derive_defer_id` (`FOUNDRY-004`).
     pub tx_hash: [u8; 32],
@@ -460,6 +463,10 @@ impl WorldState {
                 h.update(e.body_opcode.to_le_bytes());
                 h.update(e.gas_limit.to_le_bytes());
                 h.update(e.prepaid_fort.to_le_bytes());
+                if e.v17_entry {
+                    h.update(b"v2");
+                    h.update([u8::from(e.funded_from_custody)]);
+                }
             }
         }
         h.finalize().into()
@@ -3615,39 +3622,6 @@ fn register_host_interfaces(linker: &mut Linker<StoreData>) -> wasmtime::Result<
                         Err(e) => return Ok((Err(e),)),
                     }
                 }
-                let mut user_cms = Vec::with_capacity(out_user_notes_raw.len());
-                let mut out_user_notes = Vec::with_capacity(out_user_notes_raw.len());
-                for uo in out_user_notes_raw {
-                    let cm = match parse_bytes32(&uo.note_commitment, "out-user-note.note-commitment") {
-                        Ok(c) => c,
-                        Err(e) => return Ok((Err(e),)),
-                    };
-                    if uo.kem_ciphertext.len() != SEALED_KEM_HEADER_CT_BYTES {
-                        return Ok((Err(format!(
-                            "out-user-note.kem-ciphertext must be {SEALED_KEM_HEADER_CT_BYTES} bytes (kem_alg=0x02 || mlkem1024_ct[1568]), got {}",
-                            uo.kem_ciphertext.len()
-                        )),));
-                    }
-                    if uo.kem_ciphertext[0] != KEM_ALG_ML_KEM_1024 {
-                        return Ok((Err(format!(
-                            "FIP-118: out-user-note kem_alg 0x{:02x} != active ML-KEM-1024 (0x{KEM_ALG_ML_KEM_1024:02x})",
-                            uo.kem_ciphertext[0]
-                        )),));
-                    }
-                    if uo.aead_ciphertext.len() != CANONICAL_SEALED_AEAD_BYTES
-                        || uo.aead_ciphertext.len() > MAX_SEALED_AEAD_BYTES
-                    {
-                        return Ok((Err(format!(
-                            "out-user-note.aead-ciphertext must be {CANONICAL_SEALED_AEAD_BYTES} bytes, got {}",
-                            uo.aead_ciphertext.len()
-                        )),));
-                    }
-                    let ephem: [u8; 4] = uo.aead_ciphertext[0..4].try_into().unwrap();
-                    let mac: [u8; 32] = uo.aead_ciphertext[4..36].try_into().unwrap();
-                    let ct = uo.aead_ciphertext[36..].to_vec();
-                    user_cms.push(cm);
-                    out_user_notes.push((cm, uo.kem_ciphertext[1..].to_vec(), ephem, mac, ct));
-                }
                 let burn_amount = if burn_le.is_empty() {
                     0u128
                 } else {
@@ -3700,41 +3674,20 @@ fn register_host_interfaces(linker: &mut Linker<StoreData>) -> wasmtime::Result<
                     (w.cheatcodes.block_height, w.chain_id, w.genesis_hash)
                 };
 
-                // REAL Plonky3 `CustodyTransformAir` (`FTCSTY01`) STARK proof verification (Protocol V15+ v2 context)!
-                let raw_envelopes: Vec<([u8; 32], &[u8], [u8; 4], [u8; 32], &[u8])> = out_user_notes
-                    .iter()
-                    .map(|(cm, kem_ct, ephem, mac, ct)| {
-                        (*cm, kem_ct.as_slice(), *ephem, *mac, ct.as_slice())
-                    })
-                    .collect();
-                let ctx_hash = match compute_custody_transform_context_hash_v2_raw(
+                let (pub_in, _out_user_notes) = match parse_and_verify_mode_b_transform(
                     chain_id,
                     &genesis_hash,
                     &addr,
                     &in_cms,
-                    consume_attached,
-                    &out_val_cms,
-                    &raw_envelopes,
-                    burn_amount,
-                ) {
-                    Ok(h) => h,
-                    Err(e) => return Ok((Err(e),)),
-                };
-                let pub_in = match CustodyTransformPublic::from_host_bytes(
-                    &addr,
-                    &in_cms,
                     att_val_cm,
                     &out_val_cms,
-                    &user_cms,
+                    &out_user_notes_raw,
                     burn_amount,
-                    &ctx_hash,
+                    &proof,
                 ) {
-                    Ok(p) => p,
+                    Ok(res) => res,
                     Err(e) => return Ok((Err(e),)),
                 };
-                if let Err(e) = verify_custody_transform(&proof, &pub_in) {
-                    return Ok((Err(e),));
-                }
 
                 let out_note_cms = pub_in.out_note_cms_bytes();
                 {
@@ -4003,27 +3956,10 @@ fn register_host_interfaces(linker: &mut Linker<StoreData>) -> wasmtime::Result<
                 }
                 let mut id = [0u8; 32];
                 id.copy_from_slice(&defer_id_bytes);
-                if id == [0u8; 32] {
-                    return Ok((Ok(false),));
-                }
                 let eff = parent.contract_address;
                 let world = store.data().world.clone();
-                let mut w = world.lock().unwrap();
-                let found_key = w
-                    .deferred_executions
-                    .iter()
-                    .find(|(_, e)| e.defer_id == id)
-                    .map(|(&k, e)| (k, e.effective_contract, e.prepaid_fort));
-                let Some((key, owner, prepaid)) = found_key else {
-                    return Ok((Ok(false),));
-                };
-                if owner != eff {
-                    return Ok((Ok(false),));
-                }
-                w.deferred_executions.remove(&key);
-                w.deferred_escrow_total = w.deferred_escrow_total.saturating_sub(prepaid);
-                w.deferred_fee_burned = w.deferred_fee_burned.saturating_add(prepaid);
-                Ok((Ok(true),))
+                let in_cloned_init = store.data().deferred.in_cloned_init;
+                Ok((Ok(cancel_deferred_in_world(&world, eff, id, in_cloned_init)),))
             },
         )?;
         inst.func_wrap(
@@ -4074,6 +4010,33 @@ fn register_host_interfaces(linker: &mut Linker<StoreData>) -> wasmtime::Result<
     }
 
     Ok(())
+}
+
+fn cancel_deferred_in_world(
+    world: &Arc<Mutex<WorldState>>,
+    eff: [u8; 32],
+    id: [u8; 32],
+    in_cloned_init: bool,
+) -> bool {
+    if id == [0u8; 32] || in_cloned_init {
+        return false;
+    }
+    let mut w = world.lock().unwrap();
+    let found_key = w
+        .deferred_executions
+        .iter()
+        .find(|(_, e)| e.defer_id == id)
+        .map(|(&k, e)| (k, e.effective_contract, e.prepaid_fort));
+    let Some((key, owner, prepaid)) = found_key else {
+        return false;
+    };
+    if owner != eff {
+        return false;
+    }
+    w.deferred_executions.remove(&key);
+    w.deferred_escrow_total = w.deferred_escrow_total.saturating_sub(prepaid);
+    w.deferred_fee_burned = w.deferred_fee_burned.saturating_add(prepaid);
+    true
 }
 
 async fn exec_deferred_vm(
@@ -4441,6 +4404,7 @@ async fn exec_deferred_vm(
                 prepaid_fort,
                 scheduled_height: cur_height,
                 funded_from_custody: deferred_ctx.deferred_phase_funding,
+                v17_entry: true,
             },
         );
         defer_id
@@ -5039,6 +5003,83 @@ fn debit_bucket_for_payout_or_burn(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn parse_and_verify_mode_b_transform(
+    chain_id: u64,
+    genesis_hash: &[u8; 32],
+    addr: &[u8; 32],
+    in_cms: &[[u8; 32]],
+    att_val_cm: Option<[u8; 32]>,
+    out_val_cms: &[[u8; 32]],
+    out_user_notes_raw: &[WitSealedHiddenOutput],
+    burn_amount: u128,
+    proof: &[u8],
+) -> std::result::Result<
+    (CustodyTransformPublic, Vec<([u8; 32], u8, Vec<u8>, [u8; 4], [u8; 32], Vec<u8>)>),
+    String,
+> {
+    let mut user_cms = Vec::with_capacity(out_user_notes_raw.len());
+    let mut out_user_notes = Vec::with_capacity(out_user_notes_raw.len());
+    for uo in out_user_notes_raw {
+        let cm = parse_bytes32(&uo.note_commitment, "out-user-note.note-commitment")?;
+        if uo.kem_ciphertext.len() != SEALED_KEM_HEADER_CT_BYTES {
+            return Err(format!(
+                "out-user-note.kem-ciphertext must be {SEALED_KEM_HEADER_CT_BYTES} bytes (kem_alg=0x02 || mlkem1024_ct[1568]), got {}",
+                uo.kem_ciphertext.len()
+            ));
+        }
+        let kem_alg = uo.kem_ciphertext[0];
+        if kem_alg != KEM_ALG_ML_KEM_1024 {
+            return Err(format!(
+                "FIP-118: out-user-note kem_alg 0x{:02x} != active ML-KEM-1024 (0x{KEM_ALG_ML_KEM_1024:02x})",
+                kem_alg
+            ));
+        }
+        if uo.aead_ciphertext.len() != CANONICAL_SEALED_AEAD_BYTES
+            || uo.aead_ciphertext.len() > MAX_SEALED_AEAD_BYTES
+        {
+            return Err(format!(
+                "out-user-note.aead-ciphertext must be {CANONICAL_SEALED_AEAD_BYTES} bytes, got {}",
+                uo.aead_ciphertext.len()
+            ));
+        }
+        let ephem: [u8; 4] = uo.aead_ciphertext[0..4].try_into().unwrap();
+        let mac: [u8; 32] = uo.aead_ciphertext[4..36].try_into().unwrap();
+        let ct = uo.aead_ciphertext[36..].to_vec();
+        user_cms.push(cm);
+        out_user_notes.push((cm, kem_alg, uo.kem_ciphertext[1..].to_vec(), ephem, mac, ct));
+    }
+
+    // REAL Plonky3 `CustodyTransformAir` (`FTCSTY01`) STARK proof verification (Protocol V17+ `ctx:v3:` absorbing `kem_alg`, `FOUNDRY-002`)!
+    let raw_envelopes: Vec<([u8; 32], u8, &[u8], [u8; 4], [u8; 32], &[u8])> = out_user_notes
+        .iter()
+        .map(|(cm, kem_alg, kem_ct, ephem, mac, ct)| {
+            (*cm, *kem_alg, kem_ct.as_slice(), *ephem, *mac, ct.as_slice())
+        })
+        .collect();
+    let ctx_hash = compute_custody_transform_context_hash_v3_raw(
+        chain_id,
+        genesis_hash,
+        addr,
+        in_cms,
+        att_val_cm.is_some(),
+        out_val_cms,
+        &raw_envelopes,
+        burn_amount,
+    )?;
+    let pub_in = CustodyTransformPublic::from_host_bytes(
+        addr,
+        in_cms,
+        att_val_cm,
+        out_val_cms,
+        &user_cms,
+        burn_amount,
+        &ctx_hash,
+    )?;
+    verify_custody_transform(proof, &pub_in)?;
+    Ok((pub_in, out_user_notes))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5099,6 +5140,253 @@ mod tests {
         assert_eq!(w.custody_buckets[&(addr, bid)].balance, 400);
         assert_eq!(w.custody_buckets[&(addr, bid)].encumbered_balance, 50);
         assert_eq!(w.custody_burned, 200);
+    }
+
+    #[test]
+    fn foundry_002_vm_mode_b_transform_requires_v3_context_and_mlkem1024() {
+        use crate::zk::{
+            CustodyNoteWitness, CustodyTransformWitness, CustodyUserOutputWitness,
+            compute_custody_transform_context_hash_v2_raw, derive_custody_transform_public,
+            koala_compute_custody_note_commitment, koala_compute_note_commitment,
+            koala_compute_value_commitment, koala_digest_to_bytes32,
+            koala_target_contract_to_digest, prove_custody_transform,
+        };
+        use p3_field::PrimeCharacteristicRing;
+        use p3_koala_bear::KoalaBear as F;
+
+        let w = WorldState::new();
+        let addr = [0x42u8; 32];
+        let in_blinding = [F::from_u32(11); 8];
+        let out_blinding = [F::from_u32(22); 8];
+        let user_owner = [F::from_u32(33); 8];
+        let user_blinding = [F::from_u32(44); 8];
+        let cw = CustodyTransformWitness {
+            in_notes: [
+                CustodyNoteWitness { active: true, value: 10_000, blinding: in_blinding },
+                CustodyNoteWitness::default(),
+            ],
+            attached: CustodyNoteWitness::default(),
+            out_notes: [
+                CustodyNoteWitness { active: true, value: 6_000, blinding: out_blinding },
+                CustodyNoteWitness::default(),
+            ],
+            user_outputs: [
+                CustodyUserOutputWitness {
+                    active: true,
+                    owner_pk: user_owner,
+                    value: 4_000,
+                    blinding: user_blinding,
+                },
+                CustodyUserOutputWitness::default(),
+            ],
+            burn_amount: 0,
+        };
+        let native = [F::ZERO; 8];
+        let c_dig = koala_target_contract_to_digest(&addr);
+        let in_cm = koala_digest_to_bytes32(&koala_compute_custody_note_commitment(
+            &c_dig,
+            &koala_compute_value_commitment(&native, 10_000, &in_blinding),
+        ));
+        let out_val_cm =
+            koala_digest_to_bytes32(&koala_compute_value_commitment(&native, 6_000, &out_blinding));
+        let user_cm = koala_digest_to_bytes32(&koala_compute_note_commitment(
+            4_000,
+            &user_owner,
+            &native,
+            &user_blinding,
+        ));
+
+        let raw_kem_ct = vec![0x71u8; 1568];
+        let mut header_kem_ct = Vec::with_capacity(SEALED_KEM_HEADER_CT_BYTES);
+        header_kem_ct.push(KEM_ALG_ML_KEM_1024);
+        header_kem_ct.extend_from_slice(&raw_kem_ct);
+
+        let ephem = [0x10, 0x20, 0x30, 0x40];
+        let mac = [0x88u8; 32];
+        let ct = vec![0x99u8; 144];
+        let mut aead_ct = Vec::with_capacity(CANONICAL_SEALED_AEAD_BYTES);
+        aead_ct.extend_from_slice(&ephem);
+        aead_ct.extend_from_slice(&mac);
+        aead_ct.extend_from_slice(&ct);
+
+        let uo = WitSealedHiddenOutput {
+            note_commitment: user_cm.to_vec(),
+            kem_ciphertext: header_kem_ct,
+            aead_ciphertext: aead_ct.clone(),
+        };
+
+        // 1. Valid V17 `ctx:v3:` proof with `kem_alg = 0x02` MUST succeed.
+        let ctx_v3 = compute_custody_transform_context_hash_v3_raw(
+            w.chain_id,
+            &w.genesis_hash,
+            &addr,
+            &[in_cm],
+            false,
+            &[out_val_cm],
+            &[(user_cm, KEM_ALG_ML_KEM_1024, &raw_kem_ct, ephem, mac, &ct)],
+            0,
+        )
+        .unwrap();
+        let pub_v3 = derive_custody_transform_public(&cw, &addr, &ctx_v3);
+        let proof_v3 = prove_custody_transform(&cw, &pub_v3, [0x7Au8; 32]).unwrap();
+        parse_and_verify_mode_b_transform(
+            w.chain_id,
+            &w.genesis_hash,
+            &addr,
+            &[in_cm],
+            None,
+            &[out_val_cm],
+            &[uo.clone()],
+            0,
+            &proof_v3,
+        )
+        .expect("FOUNDRY-002: V17 ctx:v3: Mode B transform must verify in VM");
+
+        // 2. Retired V15/V16 `ctx:v2:` proof MUST be rejected by the V17 VM!
+        let ctx_v2 = compute_custody_transform_context_hash_v2_raw(
+            w.chain_id,
+            &w.genesis_hash,
+            &addr,
+            &[in_cm],
+            false,
+            &[out_val_cm],
+            &[(user_cm, &raw_kem_ct, ephem, mac, &ct)],
+            0,
+        )
+        .unwrap();
+        let pub_v2 = derive_custody_transform_public(&cw, &addr, &ctx_v2);
+        let proof_v2 = prove_custody_transform(&cw, &pub_v2, [0x7Bu8; 32]).unwrap();
+        assert!(
+            parse_and_verify_mode_b_transform(
+                w.chain_id,
+                &w.genesis_hash,
+                &addr,
+                &[in_cm],
+                None,
+                &[out_val_cm],
+                &[uo],
+                0,
+                &proof_v2,
+            )
+            .is_err(),
+            "FOUNDRY-002: retired ctx:v2: Mode B proof MUST be rejected in V17 VM"
+        );
+
+        // 3. Retired `kem_alg = 0x01` MUST be rejected upfront!
+        let mut bad_kem_ct = Vec::with_capacity(SEALED_KEM_HEADER_CT_BYTES);
+        bad_kem_ct.push(0x01);
+        bad_kem_ct.extend_from_slice(&raw_kem_ct);
+        let bad_uo = WitSealedHiddenOutput {
+            note_commitment: user_cm.to_vec(),
+            kem_ciphertext: bad_kem_ct,
+            aead_ciphertext: aead_ct,
+        };
+        let err = parse_and_verify_mode_b_transform(
+            w.chain_id,
+            &w.genesis_hash,
+            &addr,
+            &[in_cm],
+            None,
+            &[out_val_cm],
+            &[bad_uo],
+            0,
+            &proof_v3,
+        )
+        .unwrap_err();
+        assert!(err.contains("FIP-118"), "expected FIP-118 kem_alg error, got: {err}");
+    }
+
+    #[test]
+    fn foundry_004_state_root_binds_funded_from_custody_for_v17_entries() {
+        let mut w_wallet = WorldState::new();
+        let mut w_custody = WorldState::new();
+        let mut entry = DeferredExecution {
+            defer_id: [0x11u8; 32],
+            target_slot: 100,
+            seq: 1,
+            scheduled_timestamp_ms: 100_000,
+            effective_contract: [0x22u8; 32],
+            guard_opcode: None,
+            body_opcode: 7,
+            parameters: vec![],
+            gas_limit: 300_000,
+            prepaid_fort: 300_000_000_000,
+            scheduled_height: 1,
+            funded_from_custody: false,
+            v17_entry: true,
+        };
+        w_wallet.deferred_executions.insert((100, 1), entry.clone());
+        entry.funded_from_custody = true;
+        w_custody.deferred_executions.insert((100, 1), entry);
+
+        assert_ne!(
+            w_wallet.compute_state_root(),
+            w_custody.compute_state_root(),
+            "FOUNDRY-004: v17_entry == true MUST bind funded_from_custody into compute_state_root"
+        );
+
+        // Pre-V17 entries (`v17_entry == false`) preserve legacy commitment regardless of flag.
+        let mut w_legacy_a = WorldState::new();
+        let mut w_legacy_b = WorldState::new();
+        let mut legacy = DeferredExecution {
+            defer_id: [0x11u8; 32],
+            target_slot: 100,
+            seq: 1,
+            scheduled_timestamp_ms: 100_000,
+            effective_contract: [0x22u8; 32],
+            guard_opcode: None,
+            body_opcode: 7,
+            parameters: vec![],
+            gas_limit: 300_000,
+            prepaid_fort: 300_000_000_000,
+            scheduled_height: 1,
+            funded_from_custody: false,
+            v17_entry: false,
+        };
+        w_legacy_a.deferred_executions.insert((100, 1), legacy.clone());
+        legacy.funded_from_custody = true;
+        w_legacy_b.deferred_executions.insert((100, 1), legacy);
+        assert_eq!(w_legacy_a.compute_state_root(), w_legacy_b.compute_state_root());
+    }
+
+    #[test]
+    fn foundry_004_cancel_deferred_blocked_in_cloned_init() {
+        let mut w = WorldState::new();
+        let owner = [0x22u8; 32];
+        let defer_id = [0x99u8; 32];
+        let entry = DeferredExecution {
+            defer_id,
+            target_slot: 100,
+            seq: 1,
+            scheduled_timestamp_ms: 100_000,
+            effective_contract: owner,
+            guard_opcode: None,
+            body_opcode: 7,
+            parameters: vec![],
+            gas_limit: 300_000,
+            prepaid_fort: 300_000_000_000,
+            scheduled_height: 1,
+            funded_from_custody: false,
+            v17_entry: true,
+        };
+        w.deferred_executions.insert((100, 1), entry);
+        w.deferred_escrow_total = 300_000_000_000;
+        let world = Arc::new(Mutex::new(w));
+
+        // Inside `in_cloned_init`, `cancel-deferred` MUST return `false` and leave the entry intact!
+        assert!(
+            !cancel_deferred_in_world(&world, owner, defer_id, true),
+            "FOUNDRY-004: cancel-deferred MUST return false when in_cloned_init is true"
+        );
+        assert_eq!(world.lock().unwrap().deferred_executions.len(), 1);
+        assert_eq!(world.lock().unwrap().deferred_escrow_total, 300_000_000_000);
+        assert_eq!(world.lock().unwrap().deferred_fee_burned, 0);
+
+        // Outside `in_cloned_init`, the owner CAN cancel and burns the prepaid fee.
+        assert!(cancel_deferred_in_world(&world, owner, defer_id, false));
+        assert!(world.lock().unwrap().deferred_executions.is_empty());
+        assert_eq!(world.lock().unwrap().deferred_escrow_total, 0);
+        assert_eq!(world.lock().unwrap().deferred_fee_burned, 300_000_000_000);
     }
 
     #[test]

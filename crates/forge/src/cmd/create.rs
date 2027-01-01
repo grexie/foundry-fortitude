@@ -233,6 +233,7 @@ impl CreateArgs {
             foundry_fortitude::rpc::FortDeployRequest {
                 project_root: config.root.clone(),
                 rpc_url: rpc_url.clone(),
+                chain_id,
                 wallet: self.wallet.clone(),
                 leaf_index: self.leaf_index,
                 contract,

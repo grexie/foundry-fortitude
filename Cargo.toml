@@ -163,6 +163,7 @@ debug = "none"
 strip = "debuginfo"
 panic = "abort"
 codegen-units = 16
+overflow-checks = true
 
 # Use the `--profile profiling` flag to show symbols in release mode.
 # e.g. `cargo build --profile profiling`
@@ -223,20 +224,20 @@ foundry-common.opt-level = 3
 foundry-fortitude.opt-level = 3
 ml-dsa.opt-level = 3
 slh-dsa.opt-level = 3
-p3-koala-bear = { opt-level = 3, debug-assertions = false, overflow-checks = false }
-p3-monty-31 = { opt-level = 3, debug-assertions = false, overflow-checks = false }
-p3-poseidon2 = { opt-level = 3, debug-assertions = false, overflow-checks = false }
-p3-dft = { opt-level = 3, debug-assertions = false, overflow-checks = false }
-p3-fri = { opt-level = 3, debug-assertions = false, overflow-checks = false }
-p3-merkle-tree = { opt-level = 3, debug-assertions = false, overflow-checks = false }
-p3-uni-stark = { opt-level = 3, debug-assertions = false, overflow-checks = false }
-p3-field = { opt-level = 3, debug-assertions = false, overflow-checks = false }
-p3-matrix = { opt-level = 3, debug-assertions = false, overflow-checks = false }
-p3-air = { opt-level = 3, debug-assertions = false, overflow-checks = false }
-p3-challenger = { opt-level = 3, debug-assertions = false, overflow-checks = false }
-p3-commit = { opt-level = 3, debug-assertions = false, overflow-checks = false }
-p3-symmetric = { opt-level = 3, debug-assertions = false, overflow-checks = false }
-p3-maybe-rayon = { opt-level = 3, debug-assertions = false, overflow-checks = false }
+p3-koala-bear = { opt-level = 3, debug-assertions = false, overflow-checks = true }
+p3-monty-31 = { opt-level = 3, debug-assertions = false, overflow-checks = true }
+p3-poseidon2 = { opt-level = 3, debug-assertions = false, overflow-checks = true }
+p3-dft = { opt-level = 3, debug-assertions = false, overflow-checks = true }
+p3-fri = { opt-level = 3, debug-assertions = false, overflow-checks = true }
+p3-merkle-tree = { opt-level = 3, debug-assertions = false, overflow-checks = true }
+p3-uni-stark = { opt-level = 3, debug-assertions = false, overflow-checks = true }
+p3-field = { opt-level = 3, debug-assertions = false, overflow-checks = true }
+p3-matrix = { opt-level = 3, debug-assertions = false, overflow-checks = true }
+p3-air = { opt-level = 3, debug-assertions = false, overflow-checks = true }
+p3-challenger = { opt-level = 3, debug-assertions = false, overflow-checks = true }
+p3-commit = { opt-level = 3, debug-assertions = false, overflow-checks = true }
+p3-symmetric = { opt-level = 3, debug-assertions = false, overflow-checks = true }
+p3-maybe-rayon = { opt-level = 3, debug-assertions = false, overflow-checks = true }
 foundry-evm.opt-level = 3
 foundry-evm-core.opt-level = 3
 foundry-evm-coverage.opt-level = 3

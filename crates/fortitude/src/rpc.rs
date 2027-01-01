@@ -31,6 +31,12 @@ pub const FIP100_DEPLOY_PER_BYTE_FEE: u128 = 1_000_000;
 pub const FIP100_CALL_BASE_FEE: u128 = 100_000_000_000;
 pub const FIP100_SIMPLE_CALL_FUEL: u64 = 100_000;
 pub const FORT_CALL_DEFAULT_GAS_LIMIT: u64 = 2_000_000;
+/// Default gas limit for the follow-up creator `init` transaction (`fort-cli` parity).
+pub const DEFAULT_DEPLOY_INIT_GAS_LIMIT: u64 = 5_000_000;
+/// Exact `FIP-100` base fee floor (`5_000_000_000_000` atomic units) for the follow-up creator
+/// `init` transaction whenever `init_calldata.is_some()` (`FOUNDRY-003`).
+pub const DEFAULT_DEPLOY_INIT_FEE: u128 = FIP100_CALL_BASE_FEE
+    * (DEFAULT_DEPLOY_INIT_GAS_LIMIT as u128 / FIP100_SIMPLE_CALL_FUEL as u128);
 
 /// Computes the exact `FIP-100` (`fixed-fort-v1`) minimum deploy fee
 /// (`250B + 1M * effective_code_bytes`, adding 40 bytes for the `FORTDEP1` creator-init header
@@ -40,6 +46,18 @@ pub fn fip100_min_deploy_fee(code_bytes: usize, creator_init: bool) -> u128 {
     let eff_bytes = code_bytes.saturating_add(if creator_init { 40 } else { 0 });
     FIP100_DEPLOY_BASE_FEE
         .saturating_add(FIP100_DEPLOY_PER_BYTE_FEE.saturating_mul(eff_bytes as u128))
+}
+
+/// Computes the minimum spendable shielded note balance required before broadcasting Step 1 of a
+/// contract deployment (`FOUNDRY-003`): adds [`DEFAULT_DEPLOY_INIT_FEE`] whenever constructor
+/// `init` calldata will be submitted in Step 2 so uninitialized contracts are never stranded.
+#[inline]
+pub fn fip100_required_deploy_note_balance(deploy_fee: u128, has_init_calldata: bool) -> u128 {
+    if has_init_calldata {
+        deploy_fee.saturating_add(DEFAULT_DEPLOY_INIT_FEE)
+    } else {
+        deploy_fee
+    }
 }
 
 /// Computes the exact `FIP-100` (`fixed-fort-v1`) minimum contract-call fee
@@ -363,6 +381,9 @@ pub async fn cast_call_fortitude(
 pub struct FortDeployRequest {
     pub project_root: PathBuf,
     pub rpc_url: String,
+    /// Optional explicit `--chain-id` override; when `None`, `/status` MUST succeed with a
+    /// non-zero `chain_id` (fail-closed, never silently defaulting to Maranaia, `FOUNDRY-004`).
+    pub chain_id: Option<u64>,
     pub wallet: Option<String>,
     pub leaf_index: Option<u64>,
     pub contract: CompiledForlicaContract,
@@ -725,6 +746,32 @@ fn write_restricted_file(path: &Path, bytes: &[u8]) -> Result<()> {
     }
 }
 
+/// Resolves the target `chain_id` fail-closed (`FOUNDRY-004`): uses `/status`'s non-zero
+/// `chain_id` when available, otherwise requires an explicit non-zero `--chain-id` and refuses to
+/// silently fall back to [`MARANAIA_CHAIN_ID`].
+fn resolve_chain_id_fail_closed(
+    status: &Result<FortStatus>,
+    explicit_chain_id: Option<u64>,
+    rpc_url: &str,
+) -> Result<u64> {
+    let explicit = explicit_chain_id.filter(|&id| id != 0);
+    match status {
+        Ok(st) if st.chain_id != 0 => Ok(st.chain_id),
+        Ok(_) => explicit.ok_or_else(|| {
+            eyre::eyre!(
+                "Fortitude RPC `{rpc_url}/status` returned chain_id 0 and no `--chain-id` was \
+                 specified; refusing to silently fall back to Maranaia ({MARANAIA_CHAIN_ID})"
+            )
+        }),
+        Err(err) => explicit.ok_or_else(|| {
+            eyre::eyre!(
+                "failed to query `{rpc_url}/status` for chain_id ({err}) and no `--chain-id` was \
+                 specified; refusing to silently fall back to Maranaia ({MARANAIA_CHAIN_ID})"
+            )
+        }),
+    }
+}
+
 /// Deploys a compiled Forlica contract to a Fortitude network (local Anvil devnet via HTTP `/deploy`,
 /// or live Maranaia/Mainnet via the native `fort deploy` SDK/CLI).
 pub async fn deploy_fortitude_contract(req: FortDeployRequest) -> Result<FortDeployResult> {
@@ -732,12 +779,9 @@ pub async fn deploy_fortitude_contract(req: FortDeployRequest) -> Result<FortDep
     let valid_storage = validate_storage_mode(&req.contract.storage)?;
     let rpc_url = validate_rpc_url(&req.rpc_url)?;
     let client = FortitudeRpcClient::new(&rpc_url)?;
-    let status = client.status().await.ok();
-    let chain_id = status
-        .as_ref()
-        .map(|s| s.chain_id)
-        .filter(|&id| id != 0)
-        .unwrap_or(MARANAIA_CHAIN_ID);
+    let status_res = client.status().await;
+    let chain_id = resolve_chain_id_fail_closed(&status_res, req.chain_id, &rpc_url)?;
+    let status = status_res.ok();
 
     let init_calldata = encode_init_calldata(&req.contract, &req.constructor_args)?;
     let init_calldata_hex = init_calldata.as_ref().map(|b| format!("0x{}", hex::encode(b)));
@@ -808,13 +852,21 @@ pub async fn deploy_fortitude_contract(req: FortDeployRequest) -> Result<FortDep
     let effective_fee = req.fee.unwrap_or_else(|| {
         fip100_min_deploy_fee(req.contract.component_wasm.len(), effective_creator_init)
     });
+    // FOUNDRY-003: include `DEFAULT_DEPLOY_INIT_FEE` in pre-flight note selection whenever
+    // constructor `init_calldata` is present so Step 1 is never broadcast if Step 2 would run dry.
+    let required_note_balance =
+        fip100_required_deploy_note_balance(effective_fee, init_calldata.is_some());
     let leaf_index = match req.leaf_index.or_else(|| {
         std::env::var("FORT_LEAF_INDEX").ok().and_then(|s| s.trim().parse::<u64>().ok())
     }) {
         Some(idx) => idx,
-        None => {
-            discover_spendable_leaf_index(&fort, &wallet_path, &rpc_url, chain_id, effective_fee)?
-        }
+        None => discover_spendable_leaf_index(
+            &fort,
+            &wallet_path,
+            &rpc_url,
+            chain_id,
+            required_note_balance,
+        )?,
     };
 
     let tmp = tempfile::tempdir()?;
@@ -883,6 +935,7 @@ pub async fn deploy_fortitude_contract(req: FortDeployRequest) -> Result<FortDep
 pub async fn cast_send_fortitude(
     project_root: &Path,
     rpc_url: &str,
+    chain_id: Option<u64>,
     wallet: Option<&str>,
     leaf_index: Option<u64>,
     to: &str,
@@ -905,11 +958,11 @@ pub async fn cast_send_fortitude(
     };
 
     let client = FortitudeRpcClient::new(&resolved_rpc)?;
-    let status = client.status().await.ok();
+    let status_res = client.status().await;
 
     // Fast path ONLY for local loopback `anvil --network fortitude` simulation devnet
     // (`status.simulation == true` AND `is_loopback_url(&resolved_rpc)`, `FOUNDRY-003`).
-    if status.as_ref().is_some_and(|s| s.simulation) {
+    if status_res.as_ref().is_ok_and(|s| s.simulation) {
         if !is_loopback_url(&resolved_rpc) {
             bail!(
                 "refusing unauthenticated `simulation: true` tx fast-path on non-loopback RPC \
@@ -941,11 +994,7 @@ pub async fn cast_send_fortitude(
     let fort = resolve_fort_binary(project_root, None)?;
     let wallet_arg = resolve_wallet_arg(wallet)?;
     let wallet_path = resolve_wallet_path(project_root, &wallet_arg);
-    let chain_id = status
-        .as_ref()
-        .map(|s| s.chain_id)
-        .filter(|&id| id != 0)
-        .unwrap_or(MARANAIA_CHAIN_ID);
+    let chain_id = resolve_chain_id_fail_closed(&status_res, chain_id, &resolved_rpc)?;
 
     let effective_fee = fip100_min_call_fee(gas_limit);
     let resolved_leaf = match leaf_index.or_else(|| {
@@ -1190,6 +1239,7 @@ mod tests {
                     mutability: "mutable".to_string(),
                     shielded: false,
                 }],
+                interface_ids: vec![],
             },
             fip4_selectors: BTreeMap::new(),
             storage_layout: None,
